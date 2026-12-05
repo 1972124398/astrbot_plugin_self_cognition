@@ -9,6 +9,12 @@ import re
 from urllib.parse import unquote
 from datetime import datetime
 
+MUTUAL_RELATIONS = frozenset("朋友 好朋友 好友 同事 同学 邻居 夫妻 伴侣 恋人 合作伙伴".split())
+
+
+def person_names(entity):
+    return [name for name in (entity.get("name"), entity.get("display_name"), *entity.get("aliases", [])) if name]
+
 
 def number(value, default=0.0, low=0.0, high=1.0):
     try:
@@ -89,7 +95,7 @@ def relevant_relations(rows, entities, query, actor="", limit=12):
     mentioned = {
         e["id"]
         for e in entities
-        if e["id"] != "self" and any(name and name in query for name in [e["name"], *e.get("aliases", [])])
+        if e["id"] != "self" and any(name in query for name in person_names(e))
     }
     anchors = mentioned or ({actor} if actor else set())
     terms = tokens(query)
@@ -102,7 +108,7 @@ def relevant_relations(rows, entities, query, actor="", limit=12):
     return sorted(rows, key=score, reverse=True)[:limit]
 
 
-def parse_reflection(raw, human, *, companion=False, known_entities=(), reply=""):
+def parse_reflection(raw, human, *, companion=False, known_entities=(), relation_entities=(), reply=""):
     """Reject malformed or unsupported claims before entering a transaction.
 
     Evidence must be a literal excerpt from the captured input. This is a provenance
@@ -140,9 +146,9 @@ def parse_reflection(raw, human, *, companion=False, known_entities=(), reply=""
         values = data.get(key, [])
         return [v for v in values[:16] if isinstance(v, dict)] if isinstance(values, list) else []
 
-    def valid_entity(label):
+    def valid_entity(label, extra=()):
         return label in {"$speaker", "$self"} or (
-            bool(label) and (label in human or any(label in {e.get("name"), e.get("id")} for e in known_entities))
+            bool(label) and (label in human or any(label in [e.get("id"), *person_names(e)] for e in (*known_entities, *extra)))
         )
 
     for item in items("memories"):
@@ -155,9 +161,10 @@ def parse_reflection(raw, human, *, companion=False, known_entities=(), reply=""
         if subject == "$self" and item.get("evidence_source") == "self":
             quote = text(item.get("evidence"), 500)
             evidence = quote if quote and quote in reply else ""
+        withdrawn = item.get("withdrawn") is True
         if (
             evidence
-            and content
+            and (content or (withdrawn and text(item.get("key"), 80)))
             and key
             and valid_entity(subject)
             and kind in {"fact", "preference", "episode", "lesson", "self"}
@@ -170,6 +177,7 @@ def parse_reflection(raw, human, *, companion=False, known_entities=(), reply=""
                     "key": key,
                     "kind": kind,
                     "content": content,
+                    "withdrawn": withdrawn,
                     "evidence": evidence,
                     "evidence_source": "self"
                     if subject == "$self" and item.get("evidence_source") == "self"
@@ -185,7 +193,7 @@ def parse_reflection(raw, human, *, companion=False, known_entities=(), reply=""
         for item in items("relations"):
             evidence = supported(item)
             source, target = (text(item.get(k), 80) for k in ("source", "target"))
-            if not evidence or not valid_entity(source) or not valid_entity(target):
+            if not evidence or not valid_entity(source, relation_entities) or not valid_entity(target, relation_entities):
                 continue
             labels = item.get("labels", [item.get("label", "")])
             ended = item.get("ended_labels", [])
@@ -195,8 +203,10 @@ def parse_reflection(raw, human, *, companion=False, known_entities=(), reply=""
                 labels = []
             if not isinstance(ended, list):
                 ended = []
+            retracted = string_list(item.get("retracted_labels"))
             changes = [(label, "ended" if item.get("status") == "ended" else "current") for label in labels]
             changes += [(label, "ended") for label in ended]
+            changes += [(label, "retracted") for label in retracted]
             for value, status in changes:
                 label = text(value, 80)
                 if not label:
@@ -291,8 +301,9 @@ def parse_reflection(raw, human, *, companion=False, known_entities=(), reply=""
             titles = [value for value in string_list(item.get("titles")) if value in evidence][:8]
             if titles:
                 identity["titles"] = titles
-            if identity:
-                result["identities"].append({"entity": who, "identity": identity, "evidence": evidence})
+            removed = [name for name in string_list(item.get("remove_names")) if name in evidence]
+            if identity or removed:
+                result["identities"].append({"entity": who, "identity": identity, "remove_names": removed, "evidence": evidence})
     for item in items("intentions"):
         actor = text(item.get("actor"), 80) or "$speaker"
         topic, thought = text(item.get("topic"), 120), text(item.get("thought"), 700)
@@ -359,15 +370,18 @@ sticker_library 是当前表情库目录，可用于理解聊天梗和表情表�
   一起玩过时可记住共同的梗、默契和相处方式，不按胜负或次数评价关系。
 - memories：值得长期保留的事实或体会（subject/key/kind/content/evidence/cues），kind 可用 fact/preference/episode/lesson/self。
   纠正同一事实沿用旧 key，避免重复。具体事实 evidence 摘自 human；自己的承诺可用 subject=$self、evidence_source=self 摘自 reply，记为说过而非做完。
+  如果对方明确说某条记错了、没有新的说法，用原 key、withdrawn=true 和对应原话撤销旧记录。
   有明确时间线索时保留在 content 中；记录更新时间不是事件发生时间。
   少量明确而稳定的偏好会作为日常熟悉背景保留，例如“不吃香菜”，不要求用户提到相同词才考虑。
   用户纠正事实或偏好时，沿用旧 key 更新事实，并顺带修正相关的 people.portrait、character 或 intentions。
   仍成立的其他认识保留；共同往事可记成“以前怎样，现在怎样”，不让旧摘要继续当作当前事实。
-- people：各人的相处印象，actor 用 speakers 中的 id，portrait 可写 impression/shared_story/style/unfinished；只写有变化的部分。
+- people：各人的相处印象，actor 用已知人物 id，portrait 可写 impression/shared_story/style/unfinished。认识变了就写新的说法，旧印象明确不成立且没有替代时可用空字符串清掉对应字段。
   feeling 可省略；有真实变化时 affection=0..3、trust=-0.1..0.1，写 reason/evidence。长期积累不代表必须更热情。
   旧问题已经在闲聊中得到回答时，可把问题原文放入该人的 resolve，不必再问一遍。
-- relations：任意人物之间可叠加的自由 labels，明确不再成立的放 ended_labels，其余保留。
-  source/target/reporter 用已知 id、$speaker、$self 或明确提到的人名。保留方向、背景 description 与原话 evidence，不强行统一不同人的看法。
+- relations：主动辨认两人之间的关系，例如“我和阿宁是朋友”应留下发言者与阿宁的朋友关系。也可以记录对方提到的另外两个人。
+  朋友、同事等可并存；以前有、现在结束的放 ended_labels，一开始就认错的放 retracted_labels。纠正时沿用旧关系标签。
+  source、target 使用明确的人名、已知 id、$speaker 或 $self。evidence 引用说出关系的那位真人。把两人是朋友、认识对方和听说过对方区分开，别从同名、玩笑或自己的猜测补全关系。
+  shared_relationships 供你理解旧关系。本人这次明确纠正时，沿用列出的 source_id、target_id 和旧标签。指代有歧义就等对话说清楚。
 - character：自己的 values/outlook 短文及 preferences/habits/interests 列表。只沉淀明确偏好或反复出现的特点；列表更新时延续已有内容。
   自己的催问、记账、嘴硬、维护反馈中的玩笑不得仅凭自己说过就写成长期习惯、自我记忆或稳定人格。
 - intentions：确实还想做或想说的事，actor/topic/thought/occasion/kind/status，kind 可以自由描述，例如 ask/share/play。
@@ -384,8 +398,9 @@ sticker_library 是当前表情库目录，可用于理解聊天梗和表情表�
   例 {"actor":"user:…","topic":"演出","asked":["演出怎么样？"],"important":false,"unanswered":false}。
   这是去重状态，不是长期记忆：即使问题不值得记，只要刚才实际问过或旧问题被忽略，也必须输出对应 question_updates，不能因无其他认识就省略成 {}。
 - identities：有明确原话时记住人物的姓名、昵称、称号和自己希望被怎样称呼。
-  每项 entity 用 speakers/known 中的确定 id、$speaker、$self 或原文明说的人名；name/nickname/preferred_name/titles 都必须逐字出现在同一条 evidence 中。
+  自报姓名的 entity 用该发言者的 id 或 $speaker。提到别人时用已知 id 或原文明说的人名；name/nickname/preferred_name/titles 都必须逐字出现在同一条 evidence 中。
   name 是明确姓名，nickname 是昵称，titles 是称号列表，preferred_name 仅在本人明确表达称呼偏好时填写；不要将自己拒绝的称呼记为偏好。
+  改称呼时写新的值。被明确否认、弃用或认错的旧叫法放 remove_names，照样引用原话。
   evidence 摘自对应真人原话，分清“我的名字”“某人的名字”和转述，不靠角色设定、平台账号或机器人的称呼猜姓名。
   别人说“他是老板”不代表当前发言者是老板；重名、相同称号不等于同一个人。没有新信息就省略，不为补全画像主动询问。
 - aliases：明确的人物别称对应（entity/names/evidence），别称必须出现在真人原话中，不把推测或机器人称呼写成别称。self_reflection 仅在真的有新认识时写，可省略。
@@ -408,6 +423,8 @@ CONTEXT_FRAME = """<self_cognition>
 def living_context(recalled, name, preferences="", companion=None):
     """Translate the background's records into a small, natural reading note."""
     lines = []
+    if recalled.get("preferred_name"):
+        lines.append("需要叫到对方时，可以用对方希望的称呼：" + recalled["preferred_name"])
     character = recalled.get("character", {})
     if character.get("values"):
         lines.append("以往在意过的事：" + character["values"])
@@ -437,25 +454,28 @@ def living_context(recalled, name, preferences="", companion=None):
         lines.append("最近对自己的认识：" + own)
     if recalled.get("familiar_facts"):
         lines.append("关于" + name + "记得的小事（用得上再考虑）：" + "；".join(recalled["familiar_facts"]))
-    names = {e["id"]: e["name"] for e in recalled.get("entities", [])}
+    names = {e["id"]: e.get("display_name") or e["name"] for e in recalled.get("entities", [])}
     for relation in recalled.get("relations", [])[:10]:
         source, target = (names.get(relation[k], "某人") for k in ("source", "target"))
         reporter = names.get(relation.get("reporter"), "")
         prefix = (reporter + "提到：") if reporter else "记得："
         status = "曾经（现已结束）" if relation.get("status") == "ended" else ""
+        link = " ↔ " if relation.get("mutual") else " → "
         detail = "。" + relation["description"] if relation.get("description") else ""
         if relation.get("disputed"):
             accounts = "；".join(
                 names.get(p["reporter"], "有人")
                 + "认为"
-                + ("已不再是" if p["status"] == "ended" else "仍是")
+                + {"ended": "已不再是", "retracted": "从来不是"}.get(p["status"], "是")
                 + relation["label"]
                 + ("（" + p["description"] + "）" if p["description"] else "")
-                for p in relation["perspectives"]
+                for p in relation["perspectives"][:3]
             )
             lines.append("人物之间：关于" + source + "与" + target + "，说法有些不同：" + accounts)
+        elif relation.get("status") == "retracted":
+            lines.append("人物之间：" + prefix + "此前把" + source + "和" + target + "当作" + relation["label"] + "是认错了")
         else:
-            lines.append("人物之间：" + prefix + source + " → " + status + relation["label"] + " → " + target + detail)
+            lines.append("人物之间：" + prefix + source + link + status + relation["label"] + link + target + detail)
     for event in recalled.get("experiences", []):
         lead = {"observed": "听他们聊过：", "companion": "自己的活动经历：", "dialogue": "相处片段："}.get(
             event.get("source_kind"), "记得一段往事："

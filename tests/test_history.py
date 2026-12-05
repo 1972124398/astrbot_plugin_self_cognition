@@ -81,16 +81,20 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         archive = self.plugin.store.db.execute("SELECT original FROM history_archives").fetchone()
         self.assertEqual(json.loads(archive[0]), original + fresh)
 
-    async def test_failure_and_retry_cooldown_leave_original_intact(self):
+    async def test_failed_summary_archives_once_and_keeps_newer_turns(self):
         request = self.request()
         original = copy.deepcopy(request.contexts)
         self.context.llm_generate.side_effect = RuntimeError("offline")
         await self.prepare(request)
         await self.finish()
-        await self.prepare(request)
         self.assertEqual(request.contexts, original)
+        saved = self.plugin.store.history_summary(self.scope, request.conversation.cid)
+        await self.prepare(request)
+        self.assertEqual(request.contexts, original[saved["count"]:])
+        self.assertTrue(request.contexts)
         self.context.llm_generate.assert_awaited_once()
-        self.assertIsNone(self.plugin.store.history_summary(self.scope, request.conversation.cid))
+        archived = self.plugin.store.db.execute("SELECT original FROM history_archives").fetchone()
+        self.assertEqual(json.loads(archived[0]), original)
 
     async def test_idle_cleans_all_raw_turns_and_notifications_do_not_refresh_human_clock(self):
         self.plugin.config["history_char_limit"] = 16000
@@ -313,7 +317,7 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         await self.prepare(request)
         await self.finish()
         self.assertEqual(request.contexts, original)
-        self.assertIsNone(self.plugin.store.history_summary(self.scope, request.conversation.cid))
+        self.assertEqual(self.plugin.store.history_summary(self.scope, request.conversation.cid)["summary"]["facts"], [])
 
     async def test_recompression_does_not_renew_previous_thread_expiry(self):
         expiry = time.time() + 600

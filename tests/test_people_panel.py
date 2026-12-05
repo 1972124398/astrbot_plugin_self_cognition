@@ -74,6 +74,23 @@ class PeoplePanelTests(unittest.TestCase):
         self.assertIn('小林', person['aliases'])
         self.assertEqual(panel['portraits']['user:alice']['impression'], '很有耐心')
 
+    def test_rejected_title_and_outdated_impression_can_be_removed(self):
+        words = '我是林夏，叫我林工。'
+        self.remember('start', words, {'portrait': {'impression': '大概是工程师', 'style': '直接'},
+            'identities': [{'entity': '$speaker', 'name': '林夏', 'titles': ['林工'],
+                            'preferred_name': '林工', 'evidence': words}]})
+        words = '林工是我姐姐，别叫我林工，叫我小夏吧。'
+        self.remember('update', words, {'people': [{'actor': '$speaker', 'portrait': {'impression': ''}}],
+            'identities': [{'entity': '$speaker', 'remove_names': ['林工'], 'preferred_name': '小夏', 'evidence': words}]})
+        panel = self.store.dashboard('a')
+        person = next(p for p in panel['entities'] if p['id'] == 'user:alice')
+        self.assertEqual(person['display_name'], '小夏')
+        self.assertEqual(person['identity']['titles'], [])
+        self.assertNotIn('林工', person['aliases'])
+        self.assertEqual(person['identity']['retired_names'], ['林工'])
+        self.assertEqual(panel['portraits']['user:alice']['impression'], '')
+        self.assertEqual(panel['portraits']['user:alice']['style'], '直接')
+
     def test_panel_returns_all_edges_and_includes_people_mentioned_by_others(self):
         words = '陈然和周宁是朋友。'
         self.remember('named', words, {'relations': [{'source': '陈然', 'target': '周宁',

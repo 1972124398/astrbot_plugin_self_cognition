@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.message_components import At
-from astrbot_plugin_self_cognition.cognition import actor_key, scope_key
+from astrbot_plugin_self_cognition.cognition import actor_key, parse_reflection, scope_key
 from astrbot.api.web import PluginRequest, bind_request_context
 from astrbot.core.conversation_mgr import ConversationManager
 from astrbot.core.db.sqlite import SQLiteDatabase
@@ -270,7 +270,6 @@ class Hooks(unittest.IsolatedAsyncioTestCase):
         await self.plugin.capture_queue.join()
         stats = await self.plugin.memory.call(self.plugin.store.stats, event.get_extra(TURN)["scope"])
         self.assertEqual(stats["pending"], 1)
-        self.assertEqual(stats["failed"], 0)
 
     async def test_initiative_can_choose_silence_without_repeated_model_calls(self):
         event, _ = await self.exchange()
@@ -574,3 +573,40 @@ class Hooks(unittest.IsolatedAsyncioTestCase):
         data = self.plugin.memory.recall(batch["scope"], batch["actor"], "小明")
         self.assertEqual({r["target"] for r in data["relations"]}, {bob})
         self.assertEqual({r["label"] for r in data["relations"]}, {"朋友", "同事"})
+
+    async def test_shared_relationship_obeys_session_rules_and_can_be_corrected_in_another_chat(self):
+        alice, bob = "user:alice", "user:bob"
+        origins = {actor: "test:FriendMessage:" + actor.removeprefix("user:") for actor in (alice, bob)}
+
+        def capture(actor, name, human, captured, mentions=()):
+            origin = origins[actor]
+            job = {"id": actor, "scope": scope_key(origin, "friend"), "origin": origin, "persona_id": "friend",
+                   "generation": 0, "actor": actor, "name": name, "human": human, "reply": "",
+                   "captured": captured, "source_kind": "dialogue", "mentioned_users": list(mentions)}
+            self.assertTrue(self.plugin.store.capture(job))
+            return job
+
+        first = capture(alice, "林夏", "我和陈然是朋友。", 100, [{"id": bob, "name": "陈然"}])
+        learned = {"relations": [{"source": "$speaker", "target": bob, "label": "朋友", "evidence": first["human"]}]}
+        result = parse_reflection(json.dumps(learned), first["human"], known_entities=first["mentioned_users"])
+        self.assertTrue(self.plugin.store.apply(first, result))
+        corrected = capture(bob, "陈然", "我们已经不是朋友了。", 200)
+        await self.plugin.memory.refresh(first["scope"])
+        await self.plugin.memory.refresh(corrected["scope"])
+        self.context.llm_generate.return_value = SimpleNamespace(completion_text=json.dumps({"relations": [
+            {"source": alice, "target": "$speaker", "ended_labels": ["朋友"], "evidence": corrected["human"]},
+        ]}))
+        disabled = SimpleNamespace(scope_id=first["origin"], value={
+            "val": {first["origin"]: {"disabled_plugins": ["astrbot_plugin_self_cognition"]}},
+        })
+        with patch("astrbot_plugin_self_cognition.main.sp.range_get_async", AsyncMock(return_value=[disabled])) as rules:
+            self.assertEqual((await self.plugin.relationship_network(corrected["scope"]))["relations"], [])
+            rules.return_value = []
+            self.assertTrue(await self.plugin.process(corrected))
+            graph = await self.plugin.relationship_network(first["scope"])
+        report = json.loads(self.context.llm_generate.await_args.kwargs["prompt"])
+        self.assertEqual(report["shared_relationships"][0]["source_id"], alice)
+        edge, = graph["relations"]
+        self.assertEqual({edge["source"], edge["target"]}, {alice, bob})
+        self.assertEqual(edge["status"], "ended")
+        self.assertFalse(edge["disputed"])

@@ -346,3 +346,46 @@ class RuntimeLifeTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(applied.wait(), 2)
             self.assertIs(self.plugin.worker, worker)
             self.assertEqual(self.plugin.store.stats(pending["scope"])["pending"], 0)
+
+    async def test_failed_reflection_is_finished_and_new_dialogue_still_runs(self):
+        event, _ = await self.case.exchange()
+        job = event.get_extra(fixtures.TURN)
+        self.plugin.config["reflection_idle_seconds"] = 0
+        processed = []
+        stored = asyncio.Event()
+        process = self.plugin.process
+        finish = self.plugin.store.finish_jobs
+        finish_attempts = []
+
+        async def reflect(batch):
+            processed.append(batch["id"])
+            if batch["id"] == "failed-scene":
+                raise ValueError("unusable model output")
+            result = await process(batch)
+            stored.set()
+            return result
+
+        def finish_after_transient_failure(batch):
+            finish_attempts.append(batch["id"])
+            if len(finish_attempts) == 1:
+                raise OSError("database temporarily unavailable")
+            finish(batch)
+
+        with (
+            patch.object(self.plugin, "process", side_effect=reflect),
+            patch.object(self.plugin.store, "finish_jobs", side_effect=finish_after_transient_failure),
+        ):
+            await self.plugin.memory.call(self.plugin.store.capture, dict(job, id="failed-scene"))
+            self.plugin.ensure_worker()
+            async with asyncio.timeout(2):
+                while not self.plugin.last_error.endswith("OSError"):
+                    await asyncio.sleep(0.01)
+                self.plugin.wake.set()
+                while (await self.plugin.memory.call(self.plugin.store.stats, job["scope"]))["pending"]:
+                    await asyncio.sleep(0.01)
+            await self.plugin.memory.call(self.plugin.store.capture, dict(job, id="new-scene"))
+            self.plugin.wake.set()
+            await asyncio.wait_for(stored.wait(), 2)
+            self.assertEqual(processed, ["failed-scene", "new-scene"])
+            self.assertEqual(finish_attempts, ["failed-scene", "failed-scene"])
+            self.assertEqual(self.plugin.store.stats(job["scope"])["pending"], 0)

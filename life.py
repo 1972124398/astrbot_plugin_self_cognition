@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
-from .cognition import digest, tokens
+from .cognition import MUTUAL_RELATIONS, digest, tokens
 from .followups import blocked
+from .relationships import name_updates, relation_stance
 
 
 class LifeStore:
@@ -86,21 +87,47 @@ class LifeStore:
                 (scope, actor, question),
             )
 
-    def save_identity(self, job, item, now, entity):
-        who = entity(item["entity"])
+    def save_identity(self, job, item, now, who, speaker):
         identity = dict(item["identity"])
-        old = self.db.execute("SELECT content FROM portraits WHERE scope=? AND actor=?", (job["scope"], who)).fetchone()
+        scope = job["scope"]
+        if who != speaker:
+            identity.pop("preferred_name", None)
+        old = self.db.execute("SELECT content FROM portraits WHERE scope=? AND actor=?", (scope, who)).fetchone()
         previous = json.loads(old[0]).get("identity", {}) if old else {}
-        merged = {**previous, **identity}
-        if "titles" in identity:
-            merged["titles"] = list(dict.fromkeys([*previous.get("titles", []), *identity["titles"]]))[:16]
+        updates = dict(name_updates(previous))
         evidence = dict(previous.get("evidence", {}))
         title_evidence = dict(previous.get("title_evidence", {}))
         legacy = evidence.get("titles", {})
         for title in previous.get("titles", []):
             if title in legacy.get("quote", ""):
                 title_evidence.setdefault(title, dict(legacy))
+        fields = ("name", "nickname", "preferred_name")
+        removed = {
+            name for name in item.get("remove_names", [])
+            if updates.get(name, (0,))[0] <= now
+            and title_evidence.get(name, {}).get("updated", 0) <= now
+            and all(previous.get(key) != name or evidence.get(key, {}).get("updated", 0) <= now for key in fields)
+        }
+        for key in fields:
+            if key in identity and (evidence.get(key, {}).get("updated", 0) > now
+                                    or updates.get(identity[key], (0,))[0] > now):
+                del identity[key]
+        if "titles" in identity:
+            identity["titles"] = [title for title in identity["titles"]
+                                  if updates.get(title, (0,))[0] <= now
+                                  and title_evidence.get(title, {}).get("updated", 0) <= now]
+        if not identity and not removed:
+            return
+        merged = {**previous, **identity}
+        if "titles" in merged:
+            merged["titles"] = list(dict.fromkeys(
+                [title for title in previous.get("titles", []) if title not in removed] + identity.get("titles", [])
+            ))[:16]
         source = {"quote": item["evidence"], "source": job["id"], "updated": now}
+        for key in fields:
+            if key not in identity and merged.get(key) in removed:
+                del merged[key]
+                evidence.pop(key, None)
         for key in identity:
             if key != "titles":
                 evidence[key] = dict(source)
@@ -110,11 +137,22 @@ class LifeStore:
             merged["title_evidence"] = {title: title_evidence[title] for title in merged.get("titles", [])
                                          if title in title_evidence}
         merged["evidence"] = evidence
-        self.save_portrait(job["scope"], who, {"identity": merged}, now)
+        if who == speaker:
+            updates.update({name: [now, False] for name in removed})
+            updates.update({identity[key]: [now, True] for key in ("name", "nickname") if key in identity})
+            merged["name_updates"] = updates
+        merged["retired_names"] = sorted(
+            (set(previous.get("retired_names", [])) | removed) - set(merged.get("titles", []))
+            - {merged.get(key) for key in ("name", "nickname", "preferred_name")}
+        )
+        self.save_portrait(scope, who, {"identity": merged}, now)
+        self.db.executemany(
+            "DELETE FROM entity_aliases WHERE scope=? AND entity=? AND alias=?", [(scope, who, name) for name in removed]
+        )
         names = [identity.get(key, "") for key in ("name", "nickname", "preferred_name")]
         names.extend(identity.get("titles", []))
         self.db.executemany("INSERT OR IGNORE INTO entity_aliases VALUES(?,?,?)",
-                            [(job["scope"], name, who) for name in names if name])
+                            [(scope, name, who) for name in names if name])
 
     def save_life(self, job, result, now, entity):
         scope = job["scope"]
@@ -211,8 +249,14 @@ class LifeStore:
         for r in self.db.execute("SELECT * FROM relation_opinions WHERE scope=? ORDER BY updated DESC", (scope,)):
             opinions.setdefault((r["source"], r["target"], r["label"]), []).append(dict(r))
         for row in relations:
-            row["perspectives"] = opinions.get((row["source"], row["target"], row["label"]), [])[:3]
-            row["disputed"] = len({p["status"] for p in row["perspectives"]}) > 1
+            row["mutual"] = row["label"] in MUTUAL_RELATIONS
+            perspectives = opinions.get((row["source"], row["target"], row["label"]), [])
+            if perspectives:
+                current, perspectives, disputed = relation_stance(perspectives, row["source"], row["target"])
+                row.update({key: current[key] for key in ("status", "description", "evidence", "reporter", "updated")})
+            else:
+                disputed = False
+            row.update(perspectives=perspectives, disputed=disputed)
         return relations
 
     def next_intention(self, scope, now, allow_questions=True, considered=()):

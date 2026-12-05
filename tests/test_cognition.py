@@ -77,6 +77,21 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(self.store.enqueue(job))
         self.assertEqual(self.store.context(self.scope, self.actor)["feeling"]["affection"], 3)
 
+    def test_explicit_retraction_removes_current_fact_and_keeps_its_revision(self):
+        _, initial = self.apply()
+        key = initial["memories"][0]["key"]
+        words = "刚才说错了，那件事从来没有发生过。"
+        job = self.job("withdrawal", human=words)
+        self.store.enqueue(job)
+        parsed = parse_reflection(json.dumps({"memories": [{"key": key, "withdrawn": True, "evidence": words}]}), words)
+        self.assertTrue(self.store.apply(job, parsed, now=1800000100))
+        self.assertNotIn(key, {row["slot"] for row in self.store.context(self.scope)["memories"]})
+        self.assertEqual(self.store.db.execute("SELECT active FROM memories WHERE slot=?", (key,)).fetchone()[0], 0)
+        old = self.job("late-memory", captured=1800000050)
+        self.store.enqueue(old)
+        self.assertTrue(self.store.apply(old, initial))
+        self.assertNotIn(key, {row["slot"] for row in self.store.context(self.scope)["memories"]})
+
     def test_affection_is_durable_and_never_time_decays(self):
         self.apply()
         self.store.prune(1, 2800000000)
@@ -162,18 +177,20 @@ class StoreTests(unittest.TestCase):
         )
         self.assertNotEqual(actor_key("qq:GroupMessage:123", "alice"), actor_key("qq:GroupMessage:123", "bob"))
 
-    def test_queue_survives_restart_and_retry_exhaustion(self):
-        self.store.enqueue(self.job())
+    def test_queue_keeps_fresh_turns_and_discards_previous_failures(self):
+        for key in ("fresh", "failed", "retrying"):
+            self.store.enqueue(self.job(key))
+        with self.store.db:
+            self.store.db.execute("UPDATE jobs SET state='failed' WHERE id='failed'")
+            self.store.db.execute("UPDATE jobs SET attempts=1 WHERE id='retrying'")
         self.store.close()
         self.store = Store(self.path)
-        for i in range(5):
-            job = self.store.next_job(3000000000)
-            self.assertEqual(job["attempts"], i)
-            self.store.failed(job, 1800000000)
+        job = self.store.next_job(3000000000)
+        self.assertEqual(job["id"], "fresh")
+        self.store.finish_jobs(job)
         self.assertIsNone(self.store.next_job(3000000000))
-        self.assertEqual(self.store.stats(self.scope)["failed"], 1)
-        self.store.retry_failed(self.scope)
-        self.assertEqual(self.store.next_job(3000000000)["attempts"], 0)
+        self.assertEqual({row[0] for row in self.store.db.execute("SELECT payload FROM jobs")}, {"{}"})
+        self.assertTrue(self.store.enqueue(self.job("next-experience")))
 
     def test_disabled_scope_does_not_block_another_queue(self):
         self.store.enqueue(self.job())

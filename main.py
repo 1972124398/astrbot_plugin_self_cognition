@@ -16,6 +16,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Plain, At
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
+from astrbot.core import sp
 from astrbot.core.agent.message import TextPart
 from astrbot.core.message.message_event_result import MessageChain, ResultContentType
 from astrbot.core.utils.session_lock import session_lock_manager
@@ -32,6 +33,7 @@ from .cognition import (
     event_kind,
     number,
     parse_reflection,
+    person_names,
     scope_key,
     text,
 )
@@ -39,6 +41,7 @@ from .interop import COMPANION_CLEANUP, CompanionLink
 from .store import Store
 from .memory import Memory
 from .history import HistoryCompactor
+from .relationships import build_network, matching_relationships
 from .followups import POLICY, blocked
 
 NAME = "astrbot_plugin_self_cognition"
@@ -79,6 +82,7 @@ class SelfCognition(Star):
         self.closing = False
         self.worker = self.scheduler = self.writer = self.analysis_task = None
         self.memory = Memory(self.store)
+        self.memory.share_relationships = lambda origin: self.config.get("share_relationships", True) and self.allowed(origin)
         self.history = HistoryCompactor(self)
         self.memory.daily_enabled = lambda scope: bool(
             self.link.peer("daily_routine", self.memory.states.get(scope, {}).get("origin", "")))
@@ -134,6 +138,26 @@ class SelfCognition(Star):
             return "*" in allowed or NAME in allowed
         except Exception:
             return False
+
+    async def relationship_network(self, scope, local=None):
+        views = self.memory.relationship_views(scope, local)
+        if len(views) > 1 and any(view.get("relations") for view in views.values()):
+            try:
+                rules = await sp.range_get_async(scope="umo", key="session_plugin_config")
+                disabled = {
+                    rule.scope_id for rule in rules
+                    if NAME in rule.value["val"].get(rule.scope_id, {}).get("disabled_plugins", [])
+                }
+            except Exception as error:
+                logger.warning("Self-cognition could not read session plugin rules (%s)", type(error).__name__)
+                views = {scope: views[scope]}
+            else:
+                views = self.memory.relationship_views(scope, local)
+                views = {key: view for key, view in views.items()
+                         if key == scope or self.memory.states[key]["origin"] not in disabled}
+                if self.memory.states[scope]["origin"] in disabled:
+                    views = {scope: views[scope]}
+        return build_network(scope, views)
 
     def identity(self, event, create=True):
         origin = str(event.unified_msg_origin)
@@ -396,7 +420,10 @@ class SelfCognition(Star):
         state["last_human"] = job["captured"]
         self.initiative_considered.pop(scope, None)
         self.enqueue(job, activity_only=True)
-        recalled = self.memory.recall(scope, actor, human, int(self.n("recall_limit", 6, 1, 30)), conversation=True)
+        network = await self.relationship_network(scope)
+        recalled = self.memory.recall(
+            scope, actor, human, int(self.n("recall_limit", 6, 1, 30)), conversation=True, relationship_network=network,
+        )
         states = recalled.get("question_threads", [])[:20]
         if states:
             request.extra_user_content_parts.append(TextPart(
@@ -629,15 +656,37 @@ class SelfCognition(Star):
             payload["persona"] = state.get("persona_prompt", job.get("persona", ""))
         prompt_used = payload["persona"]
         payload["known"] = recalled
+        relationship_people = {}
+        if job["source_kind"] != "companion" and self.config.get("share_relationships", True):
+            network = await self.relationship_network(job["scope"])
+            names = {person["id"]: person["display_name"] for person in network["entities"]}
+            relations = [
+                row for row in matching_relationships(network, job["actor"], job["human"])
+                if row["shared"] or row["scope_count"] > 1
+            ][:12]
+            relationship_people = {
+                actor: names[actor] for row in relations for actor in (row["source"], row["target"])
+                if actor.startswith("user:")
+            }
+            payload["shared_relationships"] = [
+                {"source": names[row["source"]], "target": names[row["target"]], "label": row["label"],
+                 "source_id": row["source"] if row["source"] in relationship_people else "",
+                 "target_id": row["target"] if row["target"] in relationship_people else "",
+                 "status": row["status"], "disputed": row["disputed"]}
+                for row in relations
+            ]
         # Reflection must see closed topics too; selective recall is for answers,
         # not permission to rename a previously dropped question.
         payload["known"]["question_threads"] = self.memory.views.get(job["scope"], {}).get("question_threads", [])
         payload["mentioned_users"] = job.get("mentioned_users", [])
         payload["speakers"] = job.get("speakers", [{"id": job["actor"], "name": job["name"]}])
-        payload["people_known"] = {
-            speaker["id"]: self.memory.recall(job["scope"], speaker["id"], "", 3)["portrait"]
-            for speaker in payload["speakers"]
-        }
+        local_people = self.memory.views.get(job["scope"], {}).get("portraits", {})
+        relevant_people = {speaker["id"] for speaker in payload["speakers"]}
+        relevant_people.update(
+            person["id"] for person in recalled["entities"]
+            if any(name in job["human"] for name in person_names(person))
+        )
+        payload["people_known"] = {actor: local_people[actor] for actor in relevant_people if actor in local_people}
         payload["now"] = datetime.now(ZoneInfo(str(self.config.get("timezone", "Asia/Shanghai")))).isoformat()
         payload["companion"] = self.memory_companions(job["origin"])
         if catalog := self.link.sticker_catalog(job["origin"]):
@@ -662,6 +711,7 @@ class SelfCognition(Star):
             job["human"],
             companion=job["source_kind"] == "companion",
             known_entities=recalled["entities"] + job.get("mentioned_users", []) + payload["speakers"],
+            relation_entities=[{"id": actor, "name": name} for actor, name in relationship_people.items()],
             reply=job["reply"],
         )
         if not self.config.get("curiosity_enabled", True):
@@ -669,17 +719,22 @@ class SelfCognition(Star):
             result["intentions"] = [idea for idea in result.get("intentions", []) if idea["kind"] != "ask"]
             for person in result.get("people", []):
                 person["curiosity"] = []
-        applied = await self.memory.call(self.store.apply, job, result)
+        applied = await self.memory.call(self.store.apply, {**job, "relationship_people": relationship_people}, result)
         if applied:
             await self.memory.refresh(job["scope"])
         return applied
 
     async def run(self):
+        discarded = None
         while not self.closing:
             self.wake.clear()
             job = None
             independent = False
             try:
+                if discarded:
+                    await self.memory.call(self.store.finish_jobs, discarded)
+                    discarded = None
+                    self.last_error = ""
                 eligible = [s["id"] for s in self.memory.states.values() if not s["paused"] and self.allowed(s["origin"])]
                 independent = await self.independent_provider() if self.chatting() else False
                 if not self.chatting() or independent:
@@ -698,17 +753,22 @@ class SelfCognition(Star):
                 try:
                     self.analysis_independent = independent
                     self.analysis_task = asyncio.create_task(self.process(job))
-                    if await self.analysis_task:
-                        self.last_error = ""
+                    if not await self.analysis_task:
+                        discarded = job
+                        self.wake.set()
+                    self.last_error = ""
                 except asyncio.CancelledError:
                     if asyncio.current_task().cancelling():
                         raise
                     # A new real chat takes priority; the batch stays on disk.
-                    await self.memory.refresh(job["scope"])
+                    try:
+                        await self.memory.refresh(job["scope"])
+                    except Exception as error:
+                        logger.warning("Self-cognition could not refresh memory after yielding (%s)", type(error).__name__)
                 except Exception as error:
-                    self.last_error = "这段经历还没整理好：" + type(error).__name__
-                    await self.memory.call(self.store.failed, job, time.time())
-                    logger.warning("Self-cognition reflection failed (%s)", type(error).__name__)
+                    logger.warning("Self-cognition skipped a reflection (%s)", type(error).__name__)
+                    discarded = job
+                    self.wake.set()
                 finally:
                     self.analysis_task = None
                     self.analysis_independent = False
@@ -971,7 +1031,7 @@ class SelfCognition(Star):
         yield event.plain_result(
             f"自主认知 · {'暂停' if state['paused'] else '运行中'}\n"
             f"{recalled['portrait'].get('impression') or '还在慢慢熟悉，一起经历的事会记在心里。'}\n"
-            f"记忆 {stats['memories']} · 关系 {stats['relations']} · 待整理 {stats['pending']} · 失败 {stats['failed']}\n"
+            f"记忆 {stats['memories']} · 关系 {stats['relations']} · 待整理 {stats['pending']}\n"
             f"会话 UMO：{event.unified_msg_origin}\n使用 /cognition_recall 关键词 查看回忆；管理员在插件配置或认知面板管理。"
         )
 
@@ -993,9 +1053,9 @@ class SelfCognition(Star):
     @filter.permission_type(filter.PermissionType.ADMIN)
     async def control(self, event: AstrMessageEvent, action: str = ""):
         scope, _, _, _ = await self.command_identity(event)
-        if action not in {"pause", "resume", "retry", "clear_confirm"}:
+        if action not in {"pause", "resume", "clear_confirm"}:
             yield event.plain_result(
-                "/cognition_control pause|resume|retry|clear_confirm（最后一项删除本会话人格的全部认知）"
+                "/cognition_control pause|resume|clear_confirm（最后一项删除本会话人格的全部认知）"
             )
             return
         await self.do_control(scope, action)
@@ -1031,9 +1091,6 @@ class SelfCognition(Star):
                 self.history.reset(scope)
             elif action == "clear_memory":
                 await self.memory.call(self.store.clear_memory, scope)
-            elif action == "retry":
-                await self.memory.call(self.store.retry_failed, scope)
-                self.ensure_worker()
             elif action in {"contact_on", "contact_off"}:
                 await self.memory.call(self.store.contact, scope, action == "contact_on")
             else:
@@ -1137,6 +1194,8 @@ class SelfCognition(Star):
         if not state:
             return error_response("会话不存在", status_code=404)
         data = await self.memory.call(self.store.dashboard, scope, request.query.get("query", ""))
+        if not state["paused"] and self.memory.share_relationships(state["origin"]):
+            data["network"] = await self.relationship_network(scope, data)
         data["companion_cleanup_origin"] = state["origin"]
         data["companion_cleanup"] = [
             {"id": role, "label": label, "description": description}
@@ -1304,7 +1363,7 @@ class SelfCognition(Star):
             return error_response("会话不存在")
         action = payload.get("action")
         if not isinstance(action, str) or action not in {
-            "pause", "resume", "retry", "contact_on", "contact_off",
+            "pause", "resume", "contact_on", "contact_off",
             "clear_confirm", "clear_memory", "clear_context", "clear_records",
         }:
             return error_response("操作无效")

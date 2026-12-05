@@ -62,6 +62,33 @@ const scope = id => ({id, origin: `test:FriendMessage:${id}`, display_name: id =
         assert.equal(await page.locator('.person-card').count(), 6);
         assert.equal(await page.locator('.graph-person').count(), 6);
         assert.equal(await page.locator('.relation-card').count(), 6);
+        await page.evaluate(() => {
+            const {entities, relations} = window.testData;
+            window.testData.network = {entities, relations: [...relations,
+                {...relations[0], label: '室友', status: 'retracted', shared: true, evidence: '', mutual: true}]};
+        });
+        await page.locator('#refresh').click();
+        await page.locator('#relation-scope').waitFor({state: 'visible'});
+        assert.equal(await page.locator('.relation-card').count(), 7);
+        await page.locator('.graph-edge').filter({hasText: '室友'}).focus();
+        await page.keyboard.press('Enter');
+        assert.equal(await page.locator('#pair-filter').isVisible(), true);
+        assert.match(await page.locator('#pair-name').textContent(), /林夏 与 陈然/);
+        assert.match(await page.locator('#relations').textContent(), /已纠正 · 室友/);
+        if (output) {
+            fs.mkdirSync(output, {recursive: true});
+            await page.locator('#world-card').screenshot({path: path.join(output, '同人格关系网.png')});
+        }
+        await page.locator('#clear-pair').click();
+        await page.selectOption('#relation-scope', 'local');
+        assert.equal(await page.locator('.relation-card').count(), 6);
+        await page.selectOption('#relation-scope', 'network');
+        await page.selectOption('#relation-state', 'retracted');
+        assert.equal(await page.locator('.relation-card').count(), 1);
+        await page.evaluate(() => { delete window.testData.network; });
+        await page.locator('#refresh').click();
+        await page.locator('#relation-scope').waitFor({state: 'hidden'});
+        await page.locator('#world-reset').click();
         await page.selectOption('#memory-kind', 'preference');
         assert.equal(await page.locator('.memory').count(), 1);
         assert.match(await page.locator('.memory').textContent(), /无糖茶/);

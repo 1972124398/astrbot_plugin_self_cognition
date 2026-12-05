@@ -151,16 +151,12 @@ class HistoryCompactor:
     def __init__(self, plugin):
         self.plugin = plugin
         self.locks = {}
-        self.retry_at = {}
         self.tasks = {}
 
     def reset(self, scope):
         for key, task in list(self.tasks.items()):
             if key[0] == scope:
                 task.cancel()
-        for key in list(self.retry_at):
-            if key[0] == scope:
-                self.retry_at.pop(key)
 
     async def prepare(self, event, request, scope, state):
         plugin = self.plugin
@@ -186,7 +182,6 @@ class HistoryCompactor:
         now = time.time()
         key = (scope, cid)
         generation = (state or {}).get("history_generation", 0)
-        self.retry_at = {key: until for key, until in self.retry_at.items() if until > now}
         original = copy.deepcopy(request.contexts)
         # AstrBot prepends persona examples on every request and does not save them.
         # Keep them ahead of the conversation and out of the summary fingerprint.
@@ -289,7 +284,7 @@ class HistoryCompactor:
             return
         if not cut and not expired and not refresh_previous:
             return
-        if plugin.closing or not plugin.allowed(str(event.unified_msg_origin)) or key in self.retry_at:
+        if plugin.closing or not plugin.allowed(str(event.unified_msg_origin)):
             return
         running = self.tasks.get(key)
         if running is not None and not running.done():
@@ -347,6 +342,7 @@ class HistoryCompactor:
         plugin = self.plugin
         from astrbot.api import logger
 
+        previous = summary
         try:
             provider = plugin.config.get("analysis_provider_id") or await plugin.context.get_current_chat_provider_id(
                 origin
@@ -378,19 +374,18 @@ class HistoryCompactor:
                         ),
                     )
                 summary = parse_summary(response.completion_text, limit, now, expires_at)
-            if plugin.closing or not plugin.allowed(origin):
-                return
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            summary = {**previous, "format": SUMMARY_FORMAT}
+            logger.warning("Self-cognition skipped a history summary (%s)", type(error).__name__)
+        if plugin.closing or not plugin.allowed(origin):
+            return
+        try:
             saved = await plugin.memory.call(
                 plugin.store.save_history_summary, scope, cid, count, fingerprint, summary, generation, time.time()
             )
             if saved:
-                logger.info(
-                    "Self-cognition history summary ready: %s messages; applying on next matching request", count
-                )
-        except asyncio.CancelledError:
-            raise
+                logger.info("Self-cognition history summary ready: %s messages; applying on next matching request", count)
         except Exception as error:
-            self.retry_at[scope, cid] = time.time() + 300
-            logger.warning(
-                "Self-cognition history summary deferred (%s); original history retained", type(error).__name__
-            )
+            logger.warning("Self-cognition could not save history summary (%s)", type(error).__name__)

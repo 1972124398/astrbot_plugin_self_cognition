@@ -11,7 +11,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from .cognition import digest, retrieve, relevant_relations
+from .cognition import MUTUAL_RELATIONS, digest, retrieve, relevant_relations
 
 
 from .life import LifeStore
@@ -121,6 +121,9 @@ class Store(LifeStore, FollowupStore):
         self.db.commit()
         self.initialize_life()
         self.initialize_followups()
+        self.db.execute(
+            "UPDATE jobs SET state='done',payload='{}' WHERE state='failed' OR (state='pending' AND attempts>0)"
+        )
         self.db.commit()
 
     def ensure_scope(self, scope, origin, persona):
@@ -270,7 +273,6 @@ class Store(LifeStore, FollowupStore):
         if not row:
             return None
         job = json.loads(row["payload"])
-        job["attempts"] = row["attempts"]
         return job
 
     def next_batch(self, now, eligible_scopes, quiet_seconds=45, batch_turns=6, max_wait=600):
@@ -293,8 +295,6 @@ class Store(LifeStore, FollowupStore):
             )
             groups.setdefault(key, []).append((row, item))
         for values in groups.values():
-            if values[0][0]["next_at"] > now:
-                continue
             first, last = values[0][0], values[-1][0]
             if (
                 len(values) < batch_turns
@@ -320,7 +320,6 @@ class Store(LifeStore, FollowupStore):
             )
             job["human"] = "\n".join("[" + item["name"] + "] " + item["human"] for _, item in chosen)
             job["reply"] = "\n".join(item["reply"] for _, item in chosen)
-            job["attempts"] = first["attempts"]
             return job
         return None
 
@@ -348,27 +347,15 @@ class Store(LifeStore, FollowupStore):
                     self.mark_question(job["scope"], question["id"], time.time(), turn_id=job["id"])
         return accepted
 
-    def failed(self, job, now):
-        attempts = job["attempts"] + 1
+    def finish_jobs(self, job):
         with self.db:
-            self.db.executemany(
-                "UPDATE jobs SET attempts=?,next_at=?,state=? WHERE id=?",
-                [
-                    (
-                        attempts,
-                        now + min(3600, 30 * 2 ** min(attempts, 6)),
-                        "failed" if attempts >= 5 else "pending",
-                        member,
-                    )
-                    for member in job.get("member_ids", [job["id"]])
-                ],
-            )
+            self._finish_jobs(job)
 
-    def retry_failed(self, scope):
-        with self.db:
-            self.db.execute(
-                "UPDATE jobs SET state='pending',attempts=0,next_at=0 WHERE scope=? AND state='failed'", (scope,)
-            )
+    def _finish_jobs(self, job):
+        self.db.executemany(
+            "UPDATE jobs SET state='done',payload='{}' WHERE scope=? AND generation=? AND id=? AND state='pending'",
+            [(job["scope"], job["generation"], member) for member in job.get("member_ids", [job["id"]])],
+        )
 
     def apply(self, job, result, now=None):
         now = now if now is not None else time.time()
@@ -385,7 +372,20 @@ class Store(LifeStore, FollowupStore):
         scope, actor = job["scope"], job["actor"]
         companion = job["source_kind"] == "companion"
 
-        def entity(label):
+        def speaker_for(evidence, expected=None):
+            speakers = {}
+            for turn in job.get("turns", [job]):
+                if not evidence or evidence not in turn["human"]:
+                    continue
+                at = turn.get("captured") or now
+                actor = turn["actor"]
+                if actor not in speakers or at >= speakers[actor][2]:
+                    speakers[actor] = (actor, turn["name"], at)
+            if expected in speakers:
+                return speakers[expected]
+            return next(iter(speakers.values())) if len(speakers) == 1 else (None, "", now)
+
+        def entity(label, speaker=actor, speaker_name=job["name"]):
             if label not in {"$speaker", "$self"}:
                 known = self.db.execute("SELECT id FROM entities WHERE scope=? AND id=?", (scope, label)).fetchone()
                 if known:
@@ -395,29 +395,48 @@ class Store(LifeStore, FollowupStore):
                 ).fetchall()
                 if len(aliases) == 1:
                     return aliases[0]["entity"]
-            key = actor if label == "$speaker" else ("self" if label == "$self" else "named:" + digest(label)[:24])
-            name = job["name"] if label == "$speaker" else ("我" if label == "$self" else label)
+                if label in job.get("relationship_people", {}):
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO entities(scope,id,name,kind) VALUES(?,?,?,'user')",
+                        (scope, label, job["relationship_people"][label]),
+                    )
+                    return label
+            key = speaker if label == "$speaker" else ("self" if label == "$self" else "named:" + digest(label)[:24])
+            name = speaker_name if label == "$speaker" else ("我" if label == "$self" else label)
             self.db.execute(
                 "INSERT OR IGNORE INTO entities(scope,id,name,kind) VALUES(?,?,?,?)",
-                (scope, key, name, "user" if key == actor and not companion else "character"),
+                (scope, key, name, "user" if key == speaker and not companion else "character"),
             )
             return key
 
         with self.db:
             for row in result["memories"]:
-                subject = entity("$self" if companion else row["subject"])
-                old = self.db.execute(
-                    "SELECT id,content FROM memories WHERE scope=? AND subject=? AND slot=? AND active=1",
+                label = "$self" if companion else row["subject"]
+                speaker, name, at = speaker_for(row["evidence"])
+                if label == "$speaker" and not speaker:
+                    continue
+                subject = entity(label, speaker, name)
+                latest = self.db.execute(
+                    "SELECT id,content,active,updated FROM memories WHERE scope=? AND subject=? AND slot=? "
+                    "ORDER BY updated DESC,id DESC LIMIT 1",
                     (scope, subject, row["key"]),
                 ).fetchone()
+                if latest and latest["updated"] > at:
+                    continue
+                old = latest if latest and latest["active"] else None
+                if row.get("withdrawn"):
+                    if old:
+                        self.db.execute("UPDATE memories SET active=0,updated=? WHERE id=?", (at, old["id"]))
+                    continue
                 # Importance filters new acquisitions, not factual corrections.
                 # A low-priority correction must retire an old, wrong belief.
                 if not old and row["importance"] < 0.5:
                     continue
                 if old and old["content"] == row["content"]:
                     self.db.execute(
-                        "UPDATE memories SET updated=?,confidence=?,importance=? WHERE id=?",
-                        (now, row["confidence"], row["importance"], old["id"]),
+                        "UPDATE memories SET updated=?,confidence=?,importance=?,cues=? WHERE id=?",
+                        (at, row["confidence"], row["importance"], json.dumps(row.get("cues", []), ensure_ascii=False),
+                         old["id"]),
                     )
                     continue
                 self.db.execute(
@@ -425,8 +444,8 @@ class Store(LifeStore, FollowupStore):
                     (scope, subject, row["key"]),
                 )
                 self.db.execute(
-                    "INSERT INTO memories(scope,subject,slot,kind,content,evidence,source,confidence,importance,created,updated) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO memories(scope,subject,slot,kind,content,evidence,source,confidence,importance,created,updated,cues) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         scope,
                         subject,
@@ -437,18 +456,9 @@ class Store(LifeStore, FollowupStore):
                         ("own_words" if row.get("evidence_source") == "self" else job["source_kind"]) + ":" + job["id"],
                         row["confidence"],
                         row["importance"],
-                        now,
-                        now,
-                    ),
-                )
-            for row in result["memories"]:
-                self.db.execute(
-                    "UPDATE memories SET cues=? WHERE scope=? AND subject=? AND slot=? AND active=1",
-                    (
+                        at,
+                        at,
                         json.dumps(row.get("cues", []), ensure_ascii=False),
-                        scope,
-                        entity("$self" if companion else row["subject"]),
-                        row["key"],
                     ),
                 )
             for speaker in job.get("speakers", []):
@@ -459,30 +469,47 @@ class Store(LifeStore, FollowupStore):
             if not companion:
                 entity("$speaker")
                 for item in result.get("identities", []):
-                    self.save_identity(job, item, now, entity)
+                    speaker, name, at = speaker_for(item["evidence"])
+                    if speaker:
+                        who = entity(item["entity"], speaker, name)
+                        self.save_identity(job, item, at, who, speaker)
                 for row in result["relations"]:
-                    source, target = entity(row["source"]), entity(row["target"])
+                    reporter, name, at = speaker_for(row["evidence"], row.get("reporter"))
+                    if not reporter:
+                        continue
+                    entity("$speaker", reporter, name)
+                    source = entity(row["source"], reporter, name)
+                    target = entity(row["target"], reporter, name)
+                    if source == target:
+                        continue
+                    if row["label"] in MUTUAL_RELATIONS and self.db.execute(
+                        "SELECT 1 FROM relations WHERE scope=? AND source=? AND target=? AND label=?",
+                        (scope, target, source, row["label"]),
+                    ).fetchone():
+                        source, target = target, source
                     status, description = row.get("status", "current"), row.get("description", "")
-                    reporter = entity(row.get("reporter", "$speaker"))
+                    previous = self.db.execute(
+                        "SELECT status,description,updated FROM relation_opinions "
+                        "WHERE scope=? AND source=? AND target=? AND label=? AND reporter=?",
+                        (scope, source, target, row["label"], reporter),
+                    ).fetchone()
+                    if previous and previous["updated"] > at:
+                        continue
                     self.db.execute(
                         "INSERT INTO relation_opinions VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,source,target,label,reporter) "
                         "DO UPDATE SET status=excluded.status,description=excluded.description,evidence=excluded.evidence,updated=excluded.updated",
-                        (scope, source, target, row["label"], reporter, status, description, row["evidence"], now),
+                        (scope, source, target, row["label"], reporter, status, description, row["evidence"], at),
                     )
-                    previous = self.db.execute(
-                        "SELECT status,description FROM relations WHERE scope=? AND source=? AND target=? AND label=?",
-                        (scope, source, target, row["label"]),
-                    ).fetchone()
                     if previous is None or (previous["status"], previous["description"]) != (status, description):
                         self.db.execute(
                             "INSERT INTO relation_history(scope,source,target,label,status,description,evidence,reporter,created) "
                             "VALUES(?,?,?,?,?,?,?,?,?)",
-                            (scope, source, target, row["label"], status, description, row["evidence"], reporter, now),
+                            (scope, source, target, row["label"], status, description, row["evidence"], reporter, at),
                         )
                     self.db.execute(
                         "INSERT INTO relations VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,source,target,label) DO UPDATE SET "
                         "evidence=excluded.evidence,confidence=excluded.confidence,updated=excluded.updated,status=excluded.status,"
-                        "description=excluded.description,reporter=excluded.reporter",
+                        "description=excluded.description,reporter=excluded.reporter WHERE excluded.updated>=relations.updated",
                         (
                             scope,
                             source,
@@ -490,27 +517,26 @@ class Store(LifeStore, FollowupStore):
                             row["label"],
                             row["evidence"],
                             row["confidence"],
-                            now,
+                            at,
                             status,
                             description,
                             reporter,
                         ),
                     )
-                entity("$speaker")
-                people = result.get("people") or [dict(result, actor=actor)]
+                single_speaker = len({turn["actor"] for turn in job.get("turns", [job])}) == 1
+                people = result.get("people") or ([dict(result, actor=actor)] if single_speaker else [])
                 for person in people:
+                    if person["actor"] == "$speaker" and not single_speaker:
+                        continue
                     who = entity(person["actor"])
                     self.save_person(job, dict(person, actor=who), now)
             self.save_life(job, result, now, entity)
             self.save_question_updates(job, result.get("question_updates", []), now, entity)
             if result.get("self_reflection"):
                 self.save_portrait(scope, "self", {"impression": result["self_reflection"]}, now)
-            self.db.executemany(
-                "UPDATE jobs SET state='done',payload='{}' WHERE id=?",
-                [(member,) for member in job.get("member_ids", [job["id"]])],
-            )
             if companion:
                 self.db.execute("INSERT OR IGNORE INTO snapshot_receipts VALUES(?,?)", (scope, job["id"]))
+            self._finish_jobs(job)
         return True
 
     def save_portrait(self, scope, actor, changes, now):
@@ -805,9 +831,6 @@ class Store(LifeStore, FollowupStore):
         } | {
             "pending": self.db.execute(
                 "SELECT count(*) FROM jobs WHERE scope=? AND state='pending'", (scope,)
-            ).fetchone()[0],
-            "failed": self.db.execute(
-                "SELECT count(*) FROM jobs WHERE scope=? AND state='failed'", (scope,)
             ).fetchone()[0],
         }
 

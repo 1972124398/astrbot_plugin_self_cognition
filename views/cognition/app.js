@@ -86,10 +86,10 @@ async function loadScope() {
         stats = state?.stats || {};
     $('stats').replaceChildren();
     for (const [label, value] of [
-            ['认识的人物', data.entities.length],
-            ['人物间关系', data.relations.length],
+            ['本会话人物', data.entities.length],
+            ['本会话关系', data.relations.length],
             ['待整理', stats.pending || 0],
-            ['运行状态', state?.paused ? '已暂停' : stats.failed ? `${stats.failed} 项失败` : '正常']
+            ['运行状态', state?.paused ? '已暂停' : '正常']
         ]) {
         const node = el('div', undefined, 'stat');
         node.append(el('span', label), el('strong', String(value)));
