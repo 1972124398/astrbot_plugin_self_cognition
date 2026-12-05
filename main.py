@@ -341,7 +341,16 @@ class SelfCognition(Star):
         scope, actor, name, state = self.identity(event)
         if state["paused"] or not actor:
             return
-        human = text(event.get_message_str(), 12000)
+        window = event.get_extra("_reply_merge_from_window")
+        merged = getattr(window, "all_messages", None)
+        human = ""
+        if callable(merged):
+            human = "\n".join(
+                line.removeprefix("- ").strip()
+                for message in merged()
+                for line in message.lines
+            ).strip()
+        human = text(human or event.get_message_str(), 12000)
         if not human:
             return
         self.link.begin(event)

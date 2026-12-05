@@ -117,6 +117,15 @@ class Hooks(unittest.IsolatedAsyncioTestCase):
         payload = json.loads(self.context.llm_generate.call_args.kwargs["prompt"])
         self.assertEqual(payload["persona"], "你是有边界的朋友")
 
+    async def test_reflection_keeps_a_correction_from_the_merged_followup(self):
+        event = Event("下午三点提醒他。")
+        event.set_extra("_reply_merge_from_window", SimpleNamespace(all_messages=lambda: [
+            SimpleNamespace(lines=["- 下午三点提醒他。"]),
+            SimpleNamespace(lines=["- 提醒的是他，不是我。"]),
+        ]))
+        await self.prepare(event)
+        self.assertEqual(event.get_extra(TURN)["human"], "下午三点提醒他。\n提醒的是他，不是我。")
+
     async def test_task_events_never_enter_human_memory_pipeline(self):
         for key, value in (
             ("codex_bridge", {"kind": "task_result"}),

@@ -119,11 +119,12 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         from astrbot.core.agent.message import bind_checkpoint_messages, dump_messages_with_checkpoints
 
         examples = [{**message, "_no_save": True} for message in turns(2, 1000)]
-        request = self.request(examples + turns(2, 10), updated=time.time() - 7200)
+        original = examples + turns(2, 10)
+        request = self.request(original, updated=time.time() - 7200)
         await self.prepare(request)
-        self.assertEqual(request.contexts, examples)
+        self.assertEqual(request.contexts, original)
         await self.finish()
-        self.assertEqual(self.plugin.store.history_summary(self.scope, request.conversation.cid)["count"], 0)
+        self.assertEqual(self.plugin.store.history_summary(self.scope, request.conversation.cid)["count"], 4)
 
         fresh = turns(1, 15)
         request.contexts += fresh
@@ -153,7 +154,7 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(archive[0]), original)
         self.context.llm_generate.assert_not_awaited()
 
-    async def test_ready_prefix_does_not_keep_overnight_raw_tail(self):
+    async def test_ready_prefix_is_applied_and_aged_tail_is_then_summarized(self):
         request = self.request()
         await self.prepare(request)
         await self.finish()
@@ -163,15 +164,12 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
                                             time.time() - 40000, time.time())
         original = copy.deepcopy(request.contexts)
         await self.prepare(request)
-        self.assertNotIn("回复-7", encoded(request.contexts))
-        self.assertEqual(len(request.contexts), 2)
+        self.assertIn("回复-7", encoded(request.contexts))
         self.assertIn("Alice 喜欢无糖茶", encoded(request.contexts))
         archived = self.plugin.store.db.execute("SELECT original FROM history_archives ORDER BY id DESC").fetchone()
         self.assertEqual(json.loads(archived[0]), original)
-        await self.finish()
         await self.prepare(request)
-        # Later messages append to the replacement, preserving its summary
-        # anchor without resurrecting an expired raw tail.
+        await self.finish()
         request.contexts += turns(1, 5)
         await self.prepare(request)
         self.assertIn(MARKER, encoded(request.contexts))
@@ -237,7 +235,8 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(request.contexts[0]["content"].startswith(MARKER))
 
     async def test_expired_threads_removed_without_model_or_losing_stable_facts(self):
-        summary = {"facts": ["Alice 喜欢茶"], "threads": ["昨天临时的事"], "expires_at": time.time() - 1}
+        summary = {"facts": ["Alice 喜欢茶"], "threads": ["昨天临时的事"], "expires_at": time.time() - 1,
+                   "format": 2}
         request = self.request(summary_pair(summary))
         await self.prepare(request)
         result, _ = extract_summary(request.contexts)
@@ -261,6 +260,27 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         await self.finish()
         self.assertIsNone(self.event.get_extra(fixtures.TURN))
         self.assertIsNotNone(self.plugin.store.history_summary(self.scope, request.conversation.cid))
+
+    async def test_old_notification_only_tail_is_archived_without_a_model_call(self):
+        old = summary_pair({"facts": ["Alice 喜欢茶"], "threads": [], "expires_at": 0})
+        notification = [bridge_notice("编译进度"), {"role": "assistant", "content": "我等会再说"}]
+        request = self.request(old + notification, updated=time.time() - 7200)
+        self.event.set_extra("codex_bridge", {"kind": "task_progress"})
+        await self.prepare(request)
+        self.assertEqual(request.contexts, old)
+        self.context.llm_generate.assert_not_awaited()
+
+    async def test_legacy_recall_gets_a_single_refresh_on_return_to_real_chat(self):
+        old = summary_pair({"facts": ["Alice 喜欢茶", "已完成任务的进度"], "threads": [], "expires_at": 0})
+        request = self.request(old + turns(1, 5))
+        await self.prepare(request)
+        await self.finish()
+        payload = json.loads(self.context.llm_generate.await_args.kwargs["prompt"])
+        self.assertEqual(payload["history"], [])
+        self.assertEqual(payload["previous"]["facts"], ["Alice 喜欢茶", "已完成任务的进度"])
+        await self.prepare(request)
+        await self.prepare(request)
+        self.context.llm_generate.assert_awaited_once()
 
     async def test_background_generation_does_not_block_frontend(self):
         release = asyncio.Event()
@@ -339,6 +359,22 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(remaining), 2)
 
 
+def bridge_notice(progress):
+    return {
+        "role": "user",
+        "content": "<codex_task_event>\n"
+        + json.dumps(
+            {
+                "source": "codex_bridge",
+                "is_user_message": False,
+                "data": {"thread_id": "task", "progress": progress},
+            },
+            ensure_ascii=False,
+        )
+        + "</codex_task_event>",
+    }
+
+
 class SummaryRules(unittest.TestCase):
     def test_saved_plugin_drafts_are_removed_from_summarizer_evidence(self):
         data = [{"role": "user", "content": "早上好\n[reply_merge:thought:abcd1234]\n旧的催问草稿\n[/reply_merge:thought:abcd1234]"}]
@@ -351,36 +387,22 @@ class SummaryRules(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_summary("模型格式错误", 200, 100, 200)
 
-    def test_latest_bridge_snapshot_deduplicated_with_attribution(self):
-        def notice(progress):
-            return {
-                "role": "user",
-                "content": "<codex_task_event>\n"
-                + json.dumps(
-                    {
-                        "source": "codex_bridge",
-                        "is_user_message": False,
-                        "data": {"thread_id": "task", "progress": progress},
-                    },
-                    ensure_ascii=False,
-                )
-                + "</codex_task_event>",
-            }
-
+    def test_notification_projection_keeps_real_dialogue_with_its_correction(self):
         output = project_history(
             [
-                notice("旧进度"),
+                bridge_notice("旧进度"),
                 {"role": "assistant", "content": "还要问第三遍"},
                 {"role": "user", "content": "喜欢无糖茶"},
-                notice("新进度"),
+                bridge_notice("新进度"),
+                {"role": "user", "content": "Output your last task result below."},
+                {"role": "assistant", "content": "[CronJob] 提醒已执行"},
+                {"role": "user", "content": "要提醒的是他，不是我 <system_reminder>账号与时间</system_reminder>"},
             ]
         )
-        value = encoded(output)
-        self.assertIn("喜欢无糖茶", value)
-        self.assertIn("新进度", value)
-        self.assertNotIn("旧进度", value)
-        self.assertNotIn("问第三遍", value)
-        self.assertIn('"role":"tool"', value)
+        self.assertEqual(output, [
+            {"role": "user", "content": "喜欢无糖茶"},
+            {"role": "user", "content": "要提醒的是他，不是我"},
+        ])
 
     def test_multimodal_projection_drops_binary_but_keeps_all_text(self):
         content = "开头" + "长" * 20000 + "结尾"
