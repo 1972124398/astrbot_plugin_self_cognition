@@ -290,10 +290,14 @@ class SelfCognition(Star):
                     (conversation_key(job["origin"]), role), 0
                 ):
                     continue
-                await self.memory.call(self.store.capture, job, activity_only, int(self.n("queue_limit", 256, 8, 4096)))
+                if job.get("companion_kind") == "creative_work" and self.link.peer("literary_arts", job["origin"]) is None:
+                    continue
+                saved = await self.memory.call(self.store.capture, job, activity_only, int(self.n("queue_limit", 256, 8, 4096)))
                 state = await self.memory.call(self.store.scope, job["scope"])
                 if state:
                     self.memory.states[job["scope"]] = state
+                if saved and job.get("companion_kind") == "creative_work":
+                    await self.process(job)
                 if not activity_only:
                     view = self.memory.views.get(job["scope"], {})
                     view["all_questions"] = [
@@ -489,6 +493,39 @@ class SelfCognition(Star):
                 }
             )
 
+    def companion_creative_work(self, packet):
+        """Persist a delivered artwork as a scoped experience without reflecting on its fiction."""
+        origin = packet.get("origin", "")
+        if (packet.get("source") != "literary_arts" or packet.get("kind") != "creative_work"
+                or not self.allowed(origin) or self.link.peer("literary_arts", origin) is None):
+            return
+        data = packet.get("data", {})
+        persona = text(data.get("persona_id"), 300)
+        identifier = text(data.get("work_id"), 60)
+        title = text(data.get("title"), 100)
+        forms = {"poem": "诗歌", "story": "故事", "novel": "小说", "paint": "绘画",
+                 "music": "音乐", "lyrics": "歌词", "play": "剧本", "letter": "书信"}
+        form = forms.get(data.get("form"))
+        if not persona or not title or not identifier or not form:
+            return
+        scope = scope_key(origin, persona)
+        state = self.memory.identity(scope, origin, persona)
+        if state["paused"]:
+            return
+        chapter = data.get("chapter")
+        section = f"第 {chapter} 章" if isinstance(chapter, int) and chapter > 0 else ""
+        activity = "我闲时创作并分享了" if data.get("mode") == "idle" else "我在这次聊天中完成并送出了"
+        note = f"{activity}{form}《{title}》{section}（作品编号 #{identifier}）。"
+        self.enqueue({
+            "id": digest(scope, "literary_arts", identifier), "scope": scope, "origin": origin,
+            "generation": state["generation"], "persona_id": persona,
+            "persona": state.get("persona_prompt") or text(data.get("persona"), 12000),
+            "actor": "self", "name": "我", "human": note, "reply": "",
+            "source_kind": "companion", "companion_role": "literary_arts",
+            "companion_kind": "creative_work", "work_title": title,
+            "provider_id": "", "captured": time.time(),
+        })
+
     def companion_observe(self, packet):
         source, origin, kind = packet.get("source"), packet.get("origin", ""), packet.get("kind")
         if (
@@ -559,6 +596,17 @@ class SelfCognition(Star):
         state = await self.memory.call(self.store.scope, job["scope"])
         if not state or not self.allowed(job["origin"]) or state["paused"] or state["generation"] != job["generation"]:
             return False
+        if job.get("companion_kind") == "creative_work":
+            if self.link.peer("literary_arts", job["origin"]) is None:
+                await self.memory.call(self.store.finish_jobs, job)
+                return False
+            notes = [turn.get("human", "") for turn in job.get("turns", [job]) if turn.get("human")]
+            result = parse_reflection("{}", "", companion=True)
+            result["experience"] = {"title": job.get("work_title") or "文学艺术作品", "story": "\n".join(notes)[:1800]}
+            applied = await self.memory.call(self.store.apply, job, result)
+            if applied:
+                await self.memory.refresh(job["scope"])
+            return applied
         if job.get("companion_kind") == "initiative":
             # Own speech proves only that we said it, not that the recipient promised it.
             utterances = [turn.get("own_utterance", "") for turn in job.get("turns", [job])]

@@ -212,6 +212,12 @@
     "default": true,
     "hint": "在后台认知回顾时读取可用表情的文字描述，理解共同玩笑和表达语气。"
   },
+  "link_literary_arts": {
+    "type": "bool",
+    "default": true,
+    "description": "记住文学艺术里完成的作品",
+    "hint": "作品实际送达后，只记录题名、类型、章数和编号，按当前会话与人格回忆。"
+  },
   "link_play_together": {
     "description": "联动陪它玩",
     "type": "bool",
