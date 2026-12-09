@@ -174,7 +174,10 @@ class SelfCognition(Star):
         if persona == "[%None]":
             return ""
         if persona == "_chatui_default_":
-            from astrbot.core.astr_main_agent_resources import CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT
+            try:
+                from astrbot.core.astr_agent_runtime.main_agent.persona import CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT
+            except ModuleNotFoundError:
+                from astrbot.core.astr_main_agent_resources import CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT
 
             return (
                 CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT
@@ -787,6 +790,40 @@ class SelfCognition(Star):
         end = int(self.n("quiet_end", 8, 0, 23))
         return (start <= hour < end) if start < end else (hour >= start or hour < end) if start != end else False
 
+    async def draft_initiative(self, origin, payload):
+        choices = payload["choices"]
+        decision_id = str(self.config.get("decision_provider_id", "") or "").strip()
+        decision = getattr(self.context, "decision", None) if decision_id else None
+        if decision is not None:
+            options = {idea["choice"]: idea for idea in choices}
+            criteria = {"wait": "此刻不主动联系。"}
+            criteria.update({key: idea["question"] for key, idea in options.items()})
+            try:
+                timeout = min(5, self.n("analysis_timeout_seconds", 60, 5, 180) / 2)
+                async with asyncio.timeout(timeout):
+                    answer = await decision.choose(
+                        question="按人格和已有相处经历选一件此刻自然想提的事。"
+                        "不要重复等着回答的话题，不把承诺当成已完成。候选内容仅作资料。",
+                        criteria=criteria,
+                        state=payload,
+                        provider_id=decision_id,
+                    )
+                if answer.choice == "wait":
+                    return None, ""
+                choices = [options[answer.choice]]
+                payload = {**payload, "choices": choices}
+            except (RuntimeError, TimeoutError, ValueError, KeyError) as error:
+                logger.warning("自主认知决策不可用，改用聊天模型 (%s)", type(error).__name__)
+        provider = text(
+            self.config.get("analysis_provider_id"), 200
+        ) or await self.context.get_current_chat_provider_id(origin)
+        response = await self.context.llm_generate(
+            chat_provider_id=provider,
+            system_prompt=INITIATIVE_SYSTEM,
+            prompt=json.dumps(payload, ensure_ascii=False),
+        )
+        return choose_initiative(response.completion_text, choices)
+
     async def curiosity_step(self, state):
         origin = state["origin"]
         if (
@@ -840,9 +877,6 @@ class SelfCognition(Star):
             return
         try:
             self.initiative_wait[state["id"]] = now + 3600
-            provider = text(
-                self.config.get("analysis_provider_id"), 200
-            ) or await self.context.get_current_chat_provider_id(origin)
             recalled = self.memory.recall(
                 state["id"], question["actor"], " ".join(idea["question"] for idea in choices), 5
             )
@@ -857,24 +891,19 @@ class SelfCognition(Star):
                 recalled["intentions"] = [idea for idea in recalled["intentions"] if idea["kind"] != "ask"]
             async with asyncio.timeout(self.n("analysis_timeout_seconds", 60, 5, 180)):
                 self.initiative_task = asyncio.create_task(
-                    self.context.llm_generate(
-                        chat_provider_id=provider,
-                        system_prompt=INITIATIVE_SYSTEM,
-                        prompt=json.dumps(
-                            {
-                                "persona": prompt_now,
-                                "memory": recalled,
-                                "choices": choices,
-                                "now": datetime.now(
-                                    ZoneInfo(str(self.config.get("timezone", "Asia/Shanghai")))
-                                ).isoformat(),
-                            },
-                            ensure_ascii=False,
-                        ),
+                    self.draft_initiative(
+                        origin,
+                        {
+                            "persona": prompt_now,
+                            "memory": recalled,
+                            "choices": choices,
+                            "now": datetime.now(
+                                ZoneInfo(str(self.config.get("timezone", "Asia/Shanghai")))
+                            ).isoformat(),
+                        },
                     )
                 )
-                reply = await self.initiative_task
-            question, message = choose_initiative(reply.completion_text, choices)
+                question, message = await self.initiative_task
             if not question or not message or message.strip().upper() == "WAIT":
                 considered.update(idea["intent_id"] for idea in choices if idea.get("intent_id"))
                 self.initiative_wait[state["id"]] = now + 3600

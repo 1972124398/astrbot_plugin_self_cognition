@@ -146,7 +146,10 @@ class ActualPersonaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.expression_preferences(), "少用动作描写，保留自己的简短口吻。")
 
     async def test_chatui_default_uses_real_persona_instead_of_injected_background(self):
-        from astrbot.core.astr_main_agent_resources import CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT
+        try:
+            from astrbot.core.astr_agent_runtime.main_agent.persona import CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT
+        except ModuleNotFoundError:
+            from astrbot.core.astr_main_agent_resources import CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT
 
         event = fixtures.Event()
         event.set_extra("_trace_persona_id", "_chatui_default_")

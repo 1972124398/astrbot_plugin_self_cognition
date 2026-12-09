@@ -197,6 +197,26 @@ class Hooks(unittest.IsolatedAsyncioTestCase):
         await self.plugin.curiosity_step(self.plugin.store.scope(scope))
         self.context.send_message.assert_awaited_once()
 
+    async def test_decision_limits_initiative_draft_to_selected_topic(self):
+        self.plugin.config["decision_provider_id"] = "initiative-judge"
+        choices = [
+            {"choice": "intention:1", "question": "最近还弹琴吗？"},
+            {"choice": "intention:2", "question": "最近看了什么书？"},
+        ]
+        choose = AsyncMock(side_effect=[SimpleNamespace(choice="wait"), SimpleNamespace(choice="intention:2")])
+        self.context.decision = SimpleNamespace(choose=choose)
+        payload = {"choices": choices, "persona": "朋友"}
+
+        self.assertEqual(await self.plugin.draft_initiative(Event().unified_msg_origin, payload), (None, ""))
+        self.context.llm_generate.assert_not_awaited()
+        self.assertEqual(choose.await_args.kwargs["provider_id"], "initiative-judge")
+
+        self.context.llm_generate.return_value = SimpleNamespace(completion_text="最近看了什么书？")
+        question, message = await self.plugin.draft_initiative(Event().unified_msg_origin, payload)
+        self.assertEqual((question, message), (choices[1], "最近看了什么书？"))
+        draft_data = json.loads(self.context.llm_generate.await_args.kwargs["prompt"])
+        self.assertEqual(draft_data["choices"], [choices[1]])
+
     async def test_frontend_reads_natural_cached_impressions_without_database(self):
         data = reflection()
         data["portrait"] = {

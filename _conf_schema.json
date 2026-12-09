@@ -18,6 +18,13 @@
     "_special": "select_provider",
     "hint": "留空与聊天共用模型，聊天生成期间后台让路。选择不同 Provider 时，后台可继续消化经历，减少长期群聊积压；若填的是聊天同一 Provider 仍会让路。"
   },
+  "decision_provider_id": {
+    "description": "主动联系决策模型 ID",
+    "type": "string",
+    "default": "",
+    "_special": "select_provider_decision",
+    "hint": "选择或填写 AstrBot「模型提供商 → 判断」中的提供商 ID，用于选择主动话题或保持安静。正文仍由原模型起草。留空或决策服务不可用时沿用原流程。"
+  },
   "share_relationships": {
     "description": "同一人格跨会话认识人物关系",
     "type": "bool",
