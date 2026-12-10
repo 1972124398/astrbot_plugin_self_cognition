@@ -21,6 +21,7 @@ from astrbot.core.agent.message import TextPart
 from astrbot.core.message.message_event_result import MessageChain, ResultContentType
 from astrbot.core.utils.session_lock import session_lock_manager
 
+from .model_options import add_decision_model_options
 from .cognition import (
     CONTEXT_FRAME,
     REFLECT_SYSTEM,
@@ -76,6 +77,7 @@ class SelfCognition(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
+        add_decision_model_options(context, config, ("decision_provider_id",))
         ObservedGroup.owner = weakref.ref(self)
         self.store = Store(Path(StarTools.get_data_dir(NAME)) / "cognition.sqlite3")
         self.link = CompanionLink(context, config)
