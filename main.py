@@ -372,10 +372,11 @@ class SelfCognition(Star):
         scope, actor, name, state = self.identity(event)
         if state["paused"] or not actor:
             return
+        packet = event.get_extra("san_si_er_xing.merged_dialogue.v1") or {}
+        human = packet.get("text", "")
         window = event.get_extra("_reply_merge_from_window")
         merged = getattr(window, "all_messages", None)
-        human = ""
-        if callable(merged):
+        if not human and callable(merged):
             human = "\n".join(
                 line.removeprefix("- ").strip()
                 for message in merged()
@@ -390,6 +391,15 @@ class SelfCognition(Star):
             or event.get_extra("self_cognition.observation_id")
             or uuid.uuid4().hex
         )
+        mentions = {
+            str(part.qq): text(getattr(part, "name", ""), 120)
+            for part in getattr(event, "get_messages", lambda: [])()
+            if isinstance(part, At) and str(part.qq) not in {"all", "0"}
+        }
+        for message in packet.get("messages", ()):
+            for mention in message["mentions"]:
+                ident = mention["id"]
+                mentions[ident] = text(mention["name"], 120) or mentions.get(ident, "")
         job = {
             "id": digest(scope, mid, actor),
             "scope": scope,
@@ -405,9 +415,9 @@ class SelfCognition(Star):
             "provider_id": text(self.config.get("analysis_provider_id"), 200),
             "captured": time.time(),
             "mentioned_users": [
-                {"id": actor_key(origin, str(part.qq)), "name": text(part.name, 120) or str(part.qq)}
-                for part in getattr(event, "get_messages", lambda: [])()
-                if isinstance(part, At) and str(part.qq) not in {"all", "0"}
+                {"id": actor_key(origin, ident), "name": name or ident}
+                for ident, name in mentions.items()
+                if ident != str(getattr(event, "get_self_id", lambda: "")())
             ],
         }
         self.frontend[job["id"]] = time.monotonic() + 600
@@ -478,7 +488,8 @@ class SelfCognition(Star):
     @filter.after_message_sent()
     async def delivered(self, event: AstrMessageEvent):
         job = event.get_extra(TURN)
-        if not isinstance(job, dict) or job.get("stored") or not job.get("reply"):
+        if (not isinstance(job, dict) or job.get("stored") or not job.get("reply")
+                or event.get_extra("san_si_er_xing.superseded")):
             return
         if not self.allowed(job["origin"]):
             return

@@ -6,6 +6,7 @@ import unittest
 from types import SimpleNamespace
 
 import test_hooks as fixtures
+from astrbot.core.agent import message as agent_message
 from astrbot.api.provider import ProviderRequest
 from astrbot_plugin_self_cognition.cognition import scope_key
 from astrbot_plugin_self_cognition.history import (
@@ -18,6 +19,12 @@ from astrbot_plugin_self_cognition.history import (
     project_history,
     summary_pair,
 )
+
+
+def persisted_history(history):
+    if hasattr(agent_message, "bind_checkpoint_messages"):
+        return agent_message.dump_messages_with_checkpoints(agent_message.bind_checkpoint_messages(history))
+    return agent_message.dump_messages(agent_message.load_messages(history))
 
 
 def turns(count=8, size=400):
@@ -120,8 +127,6 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.contexts[2:], fresh)
 
     async def test_idle_summary_applies_once_after_the_same_persona_examples(self):
-        from astrbot.core.agent.message import bind_checkpoint_messages, dump_messages_with_checkpoints
-
         examples = [{**message, "_no_save": True} for message in turns(2, 1000)]
         original = examples + turns(2, 10)
         request = self.request(original, updated=time.time() - 7200)
@@ -138,7 +143,7 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary["facts"], ["Alice 喜欢无糖茶"])
         self.assertEqual(remaining, fresh)
 
-        saved_history = dump_messages_with_checkpoints(bind_checkpoint_messages(request.contexts[len(examples):]))
+        saved_history = persisted_history(request.contexts[len(examples):])
         previous_request = examples + saved_history
         request = self.request(previous_request + turns(1, 20))
         await self.prepare(request)
@@ -351,13 +356,11 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.contexts, original)
 
     async def test_model_serialization_preserves_summary_marker_for_next_cycle(self):
-        from astrbot.core.agent.message import bind_checkpoint_messages, dump_messages_with_checkpoints
-
         request = self.request()
         await self.prepare(request)
         await self.finish()
         await self.prepare(request)
-        request.contexts = dump_messages_with_checkpoints(bind_checkpoint_messages(request.contexts))
+        request.contexts = persisted_history(request.contexts)
         summary, remaining = extract_summary(request.contexts)
         self.assertIsNotNone(summary)
         self.assertEqual(len(remaining), 2)
