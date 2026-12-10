@@ -126,6 +126,17 @@ class Hooks(unittest.IsolatedAsyncioTestCase):
         await self.prepare(event)
         self.assertEqual(event.get_extra(TURN)["human"], "下午三点提醒他。\n提醒的是他，不是我。")
 
+    async def test_merged_turn_keeps_mentions_from_the_followup(self):
+        event = Event("帮我想个标题")
+        event.set_extra("san_si_er_xing.merged_dialogue.v1", {
+            "text": "帮我想个标题\n也听听小蓝的意见",
+            "messages": [{"mentions": [{"id": "blue", "name": "小蓝"}]}],
+        })
+        await self.prepare(event)
+        job = event.get_extra(TURN)
+        self.assertEqual(job["human"], "帮我想个标题\n也听听小蓝的意见")
+        self.assertEqual([person["name"] for person in job["mentioned_users"]], ["小蓝"])
+
     async def test_task_events_never_enter_human_memory_pipeline(self):
         for key, value in (
             ("codex_bridge", {"kind": "task_result"}),
