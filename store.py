@@ -33,6 +33,10 @@ class Store(LifeStore, FollowupStore):
           generation INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0,
           last_human REAL NOT NULL DEFAULT 0, last_sent REAL NOT NULL DEFAULT 0,
           no_contact INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS notebook_notes(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL REFERENCES scopes(id),
+          title TEXT NOT NULL, content TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS notebook_scope_idx ON notebook_notes(scope,id);
         CREATE TABLE IF NOT EXISTS entities(
           scope TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
           affection REAL NOT NULL DEFAULT 0, trust REAL NOT NULL DEFAULT .5,
@@ -131,6 +135,67 @@ class Store(LifeStore, FollowupStore):
             self.db.execute("INSERT OR IGNORE INTO scopes(id,origin,persona) VALUES(?,?,?)", (scope, origin, persona))
             self.db.execute("UPDATE scopes SET origin=? WHERE id=?", (origin, scope))
         return self.scope(scope)
+
+    def notebook(self, state, action, *, note_id=None, query="", before_id=None, title="", content="", expected=None):
+        scope = state["id"]
+        with self.db:
+            if action in {"write", "update", "delete"}:
+                self.db.execute("BEGIN IMMEDIATE")
+            current = self.scope(scope)
+            if current and (current["paused"] or current["generation"] != state["generation"]):
+                return {"ok": False, "message": "此会话的认知已暂停或发生变化，请在下一轮对话重试。"}
+
+            if action == "list":
+                sql = "SELECT id,title,substr(content,1,120) AS preview FROM notebook_notes WHERE scope=?"
+                params = [scope]
+                if before_id is not None:
+                    sql += " AND id<?"
+                    params.append(before_id)
+                if query:
+                    sql += " AND (instr(lower(title),lower(?))>0 OR instr(lower(content),lower(?))>0)"
+                    params.extend((query, query))
+                rows = self.db.execute(sql + " ORDER BY id DESC LIMIT 9", params).fetchall()
+                return {"ok": True, "notes": [dict(row) for row in rows[:8]],
+                        "next_before_id": rows[7]["id"] if len(rows) > 8 else None}
+
+            if action == "write":
+                if current is None:
+                    self.db.execute("INSERT INTO scopes(id,origin,persona) VALUES(?,?,?)",
+                                    (scope, state["origin"], state["persona"]))
+                existing = self.db.execute(
+                    "SELECT id FROM notebook_notes WHERE scope=? AND title=? AND content=? ORDER BY id DESC LIMIT 1",
+                    (scope, title, content),
+                ).fetchone()
+                if existing:
+                    return {"ok": True, "id": existing["id"], "message": "相同记录已在小本本里。"}
+                now = time.time()
+                row = self.db.execute(
+                    "INSERT INTO notebook_notes(scope,title,content,created,updated) VALUES(?,?,?,?,?)",
+                    (scope, title, content, now, now),
+                )
+                return {"ok": True, "id": row.lastrowid, "message": "已写入小本本。"}
+
+            params = (scope, note_id)
+            note = self.db.execute(
+                "SELECT id,title,content FROM notebook_notes WHERE scope=? AND id=?", params
+            ).fetchone()
+            if not note:
+                return {"ok": False, "message": "当前小本本没有这个编号的记录。"}
+            if action == "read":
+                return {"ok": True, "note": dict(note)}
+            if (note["title"], note["content"]) != expected:
+                return {"ok": False, "message": "请重新查阅这条记录的当前内容，再决定是否改动。"}
+            if action == "update":
+                self.db.execute(
+                    "UPDATE notebook_notes SET title=coalesce(nullif(?,''),title),"
+                    "content=coalesce(nullif(?,''),content),updated=? WHERE scope=? AND id=?",
+                    (title, content, time.time(), *params),
+                )
+                return {"ok": True, "id": note_id, "message": "已修改小本本记录。"}
+            if action == "delete":
+                self.db.execute("DELETE FROM notebook_notes WHERE scope=? AND id=?", params)
+                return {"ok": True, "id": note_id, "message": "已删除小本本记录。"}
+            raise ValueError("unknown notebook action")
 
     def history_state(self, scope, cid):
         row = self.db.execute("SELECT payload FROM history_states WHERE scope=? AND cid=?", (scope, cid)).fetchone()
@@ -765,7 +830,7 @@ class Store(LifeStore, FollowupStore):
         for table in (
             "memories", "entities", "relations", "relation_history", "relation_opinions", "feelings", "questions",
             "portraits", "experiences", "characters", "intentions", "question_threads", "question_receipts",
-            "entity_aliases",
+            "entity_aliases", "notebook_notes",
         ):
             self.db.execute(f"DELETE FROM {table} WHERE scope=?", (scope,))
         self.db.execute("UPDATE scopes SET last_human=0,last_sent=0 WHERE id=?", (scope,))

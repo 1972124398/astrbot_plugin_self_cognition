@@ -14,13 +14,15 @@ from astrbot.api.provider import ProviderRequest
 from astrbot.api.message_components import At
 from astrbot_plugin_self_cognition.cognition import actor_key, parse_reflection, scope_key
 from astrbot.api.web import PluginRequest, bind_request_context
+from astrbot.core.agent.tool import ToolSet
 from astrbot.core.conversation_mgr import ConversationManager
 from astrbot.core.db.sqlite import SQLiteDatabase
 from astrbot.core.platform_message_history_mgr import PlatformMessageHistoryManager
+from astrbot.core.provider.register import llm_tools
 from starlette.requests import Request
 from astrbot.core.message.message_event_result import MessageEventResult, ResultContentType
 from astrbot.core.utils.session_lock import session_lock_manager
-from astrbot_plugin_self_cognition.main import SelfCognition, TURN
+from astrbot_plugin_self_cognition.main import NOTEBOOK_TOOL, SelfCognition, TURN
 from test_cognition import HUMAN, reflection
 
 
@@ -107,6 +109,99 @@ class Hooks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.contexts, [])
         await self.plugin.prepare(event, request)
         self.assertEqual(len(request.extra_user_content_parts), 2)
+
+    async def test_notebook_can_write_find_edit_and_delete_notes(self):
+        event = Event("这件事以后应该还能用上。")
+
+        async def notebook(action, **kwargs):
+            return json.loads(await self.plugin.notebook_tool(event, action, **kwargs))
+
+        note = {"title": "还书", "content": "周三把书还给小林。"}
+        first = await notebook("write", **note)
+        note_id = first["id"]
+        self.assertEqual((await notebook("write", **note))["id"], note_id)
+        self.assertEqual([n["id"] for n in (await notebook("list", query="小林"))["notes"]], [note_id])
+        self.assertEqual((await notebook("list", query="%"))["notes"], [])
+
+        self.assertIn("先用 read", await self.plugin.notebook_tool(event, "delete", note_id=note_id))
+        await notebook("read", note_id=note_id)
+        self.assertTrue((await notebook("update", note_id=note_id, content="周四把书还给小林。"))["ok"])
+        self.assertEqual((await notebook("read", note_id=note_id))["note"],
+                         {"id": note_id, "title": "还书", "content": "周四把书还给小林。"})
+        for index in range(8):
+            await notebook("write", title=f"记事 {index}", content="以后查阅")
+        page = await notebook("list")
+        self.assertEqual(len(page["notes"]), 8)
+        last = await notebook("list", before_id=page["next_before_id"])
+        self.assertEqual([n["id"] for n in last["notes"]], [note_id])
+        self.assertIsNone(last["next_before_id"])
+
+        self.assertTrue((await notebook("delete", note_id=note_id))["ok"])
+        self.assertFalse((await notebook("read", note_id=note_id))["ok"])
+        self.context.llm_generate.assert_not_awaited()
+
+    async def test_notebook_guides_normal_chat_when_astrbot_supplies_the_tool(self):
+        tool = llm_tools.get_func(NOTEBOOK_TOOL)
+        self.assertEqual(tool.parameters["properties"]["note_id"]["type"], "number")
+        event = Event("今天终于把展览的时间定下来了。")
+        event.set_extra("_trace_persona_id", "default")
+        request = ProviderRequest(prompt=event.message, system_prompt="像朋友一样聊天。", func_tool=ToolSet([tool]))
+        await self.plugin.prepare(event, request)
+        await self.plugin.prepare(event, request)
+        self.assertEqual(request.system_prompt.count("<self_cognition_notebook>"), 1)
+        self.assertIn("由你结合实际情况决定是否动笔", request.system_prompt)
+        self.assertIn("平常闲聊可以一笔也不记", request.system_prompt)
+        self.assertIn("过时、重复或你确定已经用不到的可以删", request.system_prompt)
+        self.assertEqual(event.get_extra(TURN)["persona"], "像朋友一样聊天。")
+        self.assertIsNotNone(request.func_tool.get_tool(NOTEBOOK_TOOL))
+
+        task = Event()
+        task.set_extra("w1_event", {"is_user_message": False})
+        request = ProviderRequest(prompt=task.message, func_tool=ToolSet([tool]))
+        await self.plugin.prepare(task, request)
+        self.assertIsNone(request.func_tool.get_tool(NOTEBOOK_TOOL))
+        self.assertNotIn("<self_cognition_notebook>", request.system_prompt or "")
+
+    async def test_notebook_scope_and_pause_clear_guards(self):
+        event = Event()
+        first = json.loads(await self.plugin.notebook_tool(event, "write", title="约定", content="散步。"))
+        other_persona = Event()
+        other_persona.set_extra("_trace_persona_id", "other")
+        other_origin = Event()
+        other_origin.unified_msg_origin = "test:FriendMessage:bob"
+        for other in (other_persona, other_origin):
+            result = json.loads(await self.plugin.notebook_tool(other, "read", note_id=first["id"]))
+            self.assertFalse(result["ok"])
+            self.assertIn("先用 read", await self.plugin.notebook_tool(other, "delete", note_id=first["id"]))
+            self.assertEqual(json.loads(await self.plugin.notebook_tool(other, "list"))["notes"], [])
+
+        for marker, value in (("self_cognition_skip", True), ("w1_event", {"is_user_message": False})):
+            ignored = Event()
+            ignored.set_extra(marker, value)
+            self.assertIn("不可用", await self.plugin.notebook_tool(ignored, "list"))
+        self.plugin.config["allowed_origins"] = [other_origin.unified_msg_origin]
+        self.assertIn("不可用", await self.plugin.notebook_tool(event, "list"))
+        self.plugin.config["allowed_origins"] = []
+
+        scope = scope_key(event.unified_msg_origin, "friend")
+        await self.plugin.do_control(scope, "pause")
+        self.assertIn("暂停", await self.plugin.notebook_tool(Event(), "list"))
+        await self.plugin.do_control(scope, "resume")
+        await self.plugin.do_control(scope, "clear_memory")
+        stale = json.loads(await self.plugin.notebook_tool(event, "write", title="旧请求", content="旧资料。"))
+        self.assertFalse(stale["ok"])
+        self.assertEqual(json.loads(await self.plugin.notebook_tool(Event(), "list"))["notes"], [])
+
+    async def test_notebook_rechecks_note_when_another_chat_turn_changes_it(self):
+        first, second = Event(), Event()
+        call = self.plugin.notebook_tool
+        note_id = json.loads(await call(first, "write", title="散步", content="周三。"))["id"]
+        for event in (first, second):
+            self.assertTrue(json.loads(await call(event, "read", note_id=note_id))["ok"])
+        self.assertTrue(json.loads(await call(second, "update", note_id=note_id, content="改成周四。"))["ok"])
+        self.assertFalse(json.loads(await call(first, "delete", note_id=note_id))["ok"])
+        self.assertEqual(json.loads(await call(first, "read", note_id=note_id))["note"]["content"], "改成周四。")
+        self.assertTrue(json.loads(await call(first, "delete", note_id=note_id))["ok"])
 
     async def test_delivered_hook_is_idempotent_and_preserves_persona(self):
         event, _ = await self.exchange()

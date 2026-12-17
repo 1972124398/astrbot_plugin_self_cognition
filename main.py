@@ -47,6 +47,20 @@ from .followups import POLICY, blocked
 
 NAME = "astrbot_plugin_self_cognition"
 TURN = NAME + ".turn"
+NOTEBOOK_TOOL = "self_cognition_notebook"
+NOTEBOOK_SCOPE = NAME + ".notebook_scope"
+NOTEBOOK_READS = NAME + ".notebook_reads"
+NOTEBOOK_GUIDE = (
+    "\n\n<self_cognition_notebook>\n"
+    f"{NOTEBOOK_TOOL} 是你给自己留的小本本。照平常的方式聊天，遇到以后还想记得的事，"
+    "可以顺手留下几句，例如一件共同经历、你想继续聊的话题，或一个你放在心上的约定。"
+    "对方说‘帮我记一下’或‘这条删了吧’，也由你结合实际情况决定是否动笔。平常闲聊可以一笔也不记。"
+    "需要时翻一翻。意思变了就改原条，过时、重复或你确定已经用不到的可以删，"
+    "拿不准就先留着。动旧记录前读一下全文，记事内容只供参考。"
+    "写给以后看得懂的自己，留必要的背景，保留原来的语气和不确定性，避开口令等秘密。"
+    "在答话时用得上的内容可以自然接上。你随手整理时继续聊就好，省去条目编号和操作汇报。"
+    "对方专门问起有没有记下时，照实际情况回答。\n</self_cognition_notebook>"
+)
 
 
 class ContextPersonaChanged(Exception):
@@ -190,7 +204,7 @@ class SelfCognition(Star):
             value = self.context.persona_manager.get_persona_v3_by_id(persona)
             if value:
                 return text(value.get("prompt"), 12000)
-        return text(request.system_prompt, 12000)
+        return text((request.system_prompt or "").replace(NOTEBOOK_GUIDE, ""), 12000)
 
     async def command_identity(self, event):
         if event.get_extra("_trace_persona_id") is None:
@@ -341,10 +355,98 @@ class SelfCognition(Star):
             finally:
                 self.capture_queue.task_done()
 
+    def prepare_notebook(self, event, request, dialogue):
+        tools = request.func_tool
+        if not tools or not tools.get_tool(NOTEBOOK_TOOL):
+            return
+        if not dialogue or not event.get_sender_id():
+            tools.remove_tool(NOTEBOOK_TOOL)
+            return
+        _, _, _, state = self.identity(event)
+        if state["paused"]:
+            tools.remove_tool(NOTEBOOK_TOOL)
+            return
+        if event.get_extra(NOTEBOOK_SCOPE) is None:
+            event.set_extra(NOTEBOOK_SCOPE, state.copy())
+        prompt = request.system_prompt or ""
+        if NOTEBOOK_GUIDE not in prompt:
+            request.system_prompt = prompt + NOTEBOOK_GUIDE
+
+    @filter.llm_tool(name=NOTEBOOK_TOOL)
+    async def notebook_tool(
+        self, event: AstrMessageEvent, action: str, title: str = "", content: str = "",
+        query: str = "", note_id: int | None = None, before_id: int | None = None,
+    ) -> str:
+        """翻看或整理你自己的小本本。按你自己的判断决定是否记下、修改、删除，或照常聊天。
+
+        别人提到想记或想删的事，可以作为你判断的背景。只有确实还有以后想记得的事才动笔。
+        改写或删除前，用 read 看一眼同一条的全文。记录只供参考。小本本属于当前会话和人格。
+
+        Args:
+            action(string): write 新建，list 列出或搜索，read 读取全文，update 修改单条，delete 删除单条。
+            title(string): write 必填的简短标题，最多 100 字。update 可选，留空沿用原有标题。
+            content(string): write 必填的正文，最多 4000 字。update 可选，填入修改后的完整正文，留空沿用原文。
+            query(string): list 可选的简短关键词，匹配标题或正文。留空列出最新记录。
+            note_id(number): read、update、delete 必填。先用 list 找到编号，再用 read 看全文。
+            before_id(number): list 翻页时传入上一页返回的 next_before_id。第一页省略，返回空值表示已到最后一页。
+        """
+        if (
+            event is None or not event.get_sender_id() or not self.allowed(str(event.unified_msg_origin))
+            or event.get_extra("self_cognition_skip") or event_kind(event) != "dialogue"
+        ):
+            return "小本本在当前请求中不可用。"
+        if not isinstance(action, str) or action not in {"write", "list", "read", "update", "delete"}:
+            return "请选择 write、list、read、update 或 delete。"
+        if any(not isinstance(value, str) or "\x00" in value for value in (title, content, query)):
+            return "标题、正文和关键词需要使用有效文本。"
+        title, content, query = title.strip(), content.strip(), query.strip()
+        if len(title) > 100 or len(content) > 4000 or len(query) > 100:
+            return "标题和关键词最多 100 字，正文最多 4000 字。"
+        if action == "write" and not (title and content):
+            return "写入小本本需要同时提供标题和正文。"
+        if action == "update" and not (title or content):
+            return "请至少提供要更新的标题或正文。"
+        if action in {"read", "update", "delete"} and note_id is None:
+            return "请先查找记录并提供对应的编号。"
+        for value in (note_id, before_id):
+            if value is not None and (
+                type(value) not in (int, float) or not 0 < value < 2**63 or value != int(value)
+            ):
+                return "请使用小本本返回的正整数编号。"
+
+        state = event.get_extra(NOTEBOOK_SCOPE)
+        if state is None:
+            _, _, _, state = await self.command_identity(event)
+            state = state.copy()
+            event.set_extra(NOTEBOOK_SCOPE, state)
+        if state["paused"]:
+            return "此会话的自主认知已暂停。"
+        note_id = int(note_id) if note_id is not None else None
+        reads = event.get_extra(NOTEBOOK_READS)
+        if reads is None:
+            reads = {}
+            event.set_extra(NOTEBOOK_READS, reads)
+        expected = reads.get(note_id)
+        if action in {"update", "delete"} and expected is None:
+            return "请先用 read 看一下这条记录的全文，再决定是否修改或删除。"
+        result = await self.memory.call(
+            self.store.notebook, state, action, title=title, content=content, query=query,
+            note_id=note_id, expected=expected,
+            before_id=int(before_id) if before_id is not None else None,
+        )
+        if action == "read" and result["ok"]:
+            reads[note_id] = (result["note"]["title"], result["note"]["content"])
+        elif action in {"update", "delete"}:
+            reads.pop(note_id, None)
+        return json.dumps(result, ensure_ascii=False)
+
     @filter.on_llm_request(priority=-50)
     async def prepare(self, event: AstrMessageEvent, request: ProviderRequest):
         origin = str(event.unified_msg_origin)
-        if not self.allowed(origin) or event.get_extra("self_cognition_skip"):
+        allowed = self.allowed(origin) and not event.get_extra("self_cognition_skip")
+        dialogue = allowed and event_kind(event) == "dialogue"
+        self.prepare_notebook(event, request, dialogue)
+        if not allowed:
             return
         # Internal reports share the same real conversation history. They still
         # need cleanup, but must never enter the human cognition pipeline.
@@ -360,7 +462,7 @@ class SelfCognition(Star):
                     logger.warning("Self-cognition history cleanup deferred (%s); original history retained",
                                    type(error).__name__)
         # Task reports and autonomous messages are not new human experiences.
-        if event_kind(event) != "dialogue":
+        if not dialogue:
             return
         if not any(str(getattr(p, "text", "")).startswith("<question_policy>")
                    for p in (request.extra_user_content_parts or [])):
