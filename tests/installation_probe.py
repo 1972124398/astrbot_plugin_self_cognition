@@ -57,13 +57,21 @@ async def verify(source):
 
         instance = metadata.star_cls
         metadata.config.save_config({"allowed_origins": [origin]})
-        await instance.memory.call(instance.store.ensure_scope, scope, origin, "default")
+        state = await instance.memory.call(instance.store.ensure_scope, scope, origin, "default")
+        note = await instance.memory.call(instance.store.notebook, state, "write", title="约定", content="一起读书。")
+        assert note["ok"]
+        assert core.star_context.get_llm_tool_manager().get_func("self_cognition_notebook").active
         success, error = await manager.reload(name)
         assert success, error
         current = core.star_context.get_registered_star(name)
         assert current and current.star_cls is not instance
         assert current.config["allowed_origins"] == [origin]
-        assert await current.star_cls.memory.call(current.star_cls.store.scope, scope)
+        memory, store = current.star_cls.memory, current.star_cls.store
+        state = await memory.call(store.scope, scope)
+        assert state
+        saved = await memory.call(store.notebook, state, "read", note_id=note["id"])
+        assert saved["note"]["content"] == "一起读书。"
+        assert core.star_context.get_llm_tool_manager().get_func("self_cognition_notebook").active
         assert [page.name for page in await page_service.discover_plugin_pages(current)] == ["cognition"]
     finally:
         await core.stop()
